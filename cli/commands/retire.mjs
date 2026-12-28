@@ -12,19 +12,21 @@ import {
   lstatSync,
   readFileSync,
   realpathSync,
-  rmSync,
+  rmdirSync,
 } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { basename, dirname, extname, relative, resolve, sep } from 'node:path';
 import { commitFileTransaction } from '../writers/file-transaction.mjs';
 import { scanDocumentLifecycle } from '../scanners/document-lifecycle.mjs';
-import { parseSpecId, readSpecRegistry } from '../scanners/spec-registry.mjs';
+import { readSpecRegistry } from '../scanners/spec-registry.mjs';
+import { recordedPathIds, resolveSpecId } from '../scanners/spec-ids.mjs';
 import {
   collectRequirementIdsFromContent,
   requirementPatterns,
 } from '../shared-requirements.mjs';
+import { STATE_FILES, resolveStatePath } from '../shared-state-paths.mjs';
 
-const MANIFEST_PATH = '.docguard-archive.json';
+const ARCHIVE_PATHS = new Set([STATE_FILES.archive.legacy, STATE_FILES.archive.canonical]);
 const PROTECTED_PREFIXES = ['.git', '.local', '.docguard'];
 const DOCUMENT_EXTENSIONS = new Set(['.md', '.mdx', '.rst', '.adoc']);
 
@@ -61,10 +63,10 @@ function validateSelection(root, input) {
   if (!rel || rel === '.' || rel === '..' || rel.startsWith('../')) {
     throw new Error(`Retirement path must stay inside the repository: ${input}`);
   }
+  if (ARCHIVE_PATHS.has(rel)) throw new Error(`Retirement refuses its recovery manifest: ${rel}`);
   if (PROTECTED_PREFIXES.some(prefix => rel === prefix || rel.startsWith(`${prefix}/`))) {
     throw new Error(`Retirement refuses protected path: ${rel}`);
   }
-  if (rel === MANIFEST_PATH) throw new Error(`Retirement refuses its recovery manifest: ${rel}`);
   if (!existsSync(absolute)) throw new Error(`Retirement path does not exist: ${rel}`);
   if (lstatSync(absolute).isSymbolicLink()) throw new Error(`Retirement refuses symlinks: ${rel}`);
   const resolved = realpathSync(absolute);
@@ -143,24 +145,41 @@ function assertCleanTrackedDocument(projectDir, input, label) {
 
 function assertNoLiveBackreferences(projectDir, files) {
   const selected = new Set(files);
-  const docs = trackedFiles(projectDir, ['*.md']);
+  const docs = git(projectDir, ['ls-files', '-z'])
+    .split('\0')
+    .filter(Boolean)
+    .map(toPosix)
+    .filter(file => DOCUMENT_EXTENSIONS.has(extname(file).toLowerCase()));
   for (const doc of docs) {
     if (selected.has(doc)) continue;
     const absolute = resolve(projectDir, doc);
     if (!existsSync(absolute)) continue;
     let content;
     try { content = readFileSync(absolute, 'utf8'); } catch { continue; }
-    const link = /!?\[[^\]]*\]\((?:<([^>]+)>|([^\s)]+))(?:\s+[^)]*)?\)/g;
-    let match;
-    while ((match = link.exec(content)) !== null) {
-      const raw = (match[1] || match[2] || '').split('#')[0].split('?')[0];
-      if (!raw || raw.startsWith('/') || /^[a-z][a-z0-9+.-]*:/i.test(raw)) continue;
-      let decoded = raw;
-      try { decoded = decodeURIComponent(raw); } catch { /* use literal path */ }
-      const target = toPosix(relative(projectDir, resolve(dirname(absolute), decoded)));
-      if (!selected.has(target)) continue;
-      const line = content.slice(0, match.index).split('\n').length;
-      throw new Error(`Retirement refuses ${target}; live backreference remains at ${doc}:${line}.`);
+    let fence = null;
+    const lines = content.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      const lineText = lines[i];
+      const fm = lineText.match(/^\s{0,3}(`{3,}|~{3,})/);
+      if (fm) {
+        const ch = fm[1][0];
+        const len = fm[1].length;
+        if (!fence) fence = { ch, len };
+        else if (fence.ch === ch && len >= fence.len && lineText.slice(fm[0].length).trim() === '') fence = null;
+        continue;
+      }
+      if (fence) continue;
+      const link = /!?\[[^\]]*\]\((?:<([^>]+)>|([^\s)]+))(?:\s+[^)]*)?\)/g;
+      let match;
+      while ((match = link.exec(lineText)) !== null) {
+        const raw = (match[1] || match[2] || '').split('#')[0].split('?')[0];
+        if (!raw || raw.startsWith('/') || /^[a-z][a-z0-9+.-]*:/i.test(raw)) continue;
+        let decoded = raw;
+        try { decoded = decodeURIComponent(raw); } catch { /* use literal path */ }
+        const target = toPosix(relative(projectDir, resolve(dirname(absolute), decoded)));
+        if (!selected.has(target)) continue;
+        throw new Error(`Retirement refuses ${target}; live backreference remains at ${doc}:${i + 1}.`);
+      }
     }
   }
 }
@@ -208,14 +227,14 @@ function retentionRef(projectDir, explicit) {
 }
 
 function loadManifest(projectDir) {
-  const path = resolve(projectDir, MANIFEST_PATH);
-  if (!existsSync(path)) return { schemaVersion: 1, strategy: 'git-history', entries: [] };
+  const { abs: path, rel, exists } = resolveStatePath(projectDir, 'archive');
+  if (!exists) return { schemaVersion: 1, strategy: 'git-history', entries: [] };
   let parsed;
   try { parsed = JSON.parse(readFileSync(path, 'utf8')); } catch {
-    throw new Error(`${MANIFEST_PATH} is not valid JSON.`);
+    throw new Error(`${rel} is not valid JSON.`);
   }
   if (parsed?.schemaVersion !== 1 || parsed?.strategy !== 'git-history' || !Array.isArray(parsed.entries)) {
-    throw new Error(`${MANIFEST_PATH} does not use the supported schema.`);
+    throw new Error(`${rel} does not use the supported schema.`);
   }
   return parsed;
 }
@@ -249,9 +268,11 @@ function writeArchive(projectDir, config, flags) {
   const manifest = loadManifest(projectDir);
   const patterns = requirementPatterns(config);
   const specIdsByDirectory = new Map();
+  const recordedIds = recordedPathIds(readSpecRegistry(projectDir));
   for (const path of files) {
     if (basename(path).toLowerCase() !== 'spec.md') continue;
-    const specId = parseSpecId(readFileSync(resolve(projectDir, path), 'utf8'));
+    // docguard.spec-ids-from-path#FR-007: the declared ID, or the one recorded from the folder.
+    const specId = resolveSpecId({ projectDir, config, relPath: path, content: readFileSync(resolve(projectDir, path), 'utf8'), recorded: recordedIds.get(path) }).id;
     if (specId) specIdsByDirectory.set(dirname(path), specId);
   }
   const entries = files.map(path => {
@@ -279,8 +300,9 @@ function writeArchive(projectDir, config, flags) {
 
   const next = { ...manifest, entries: [...manifest.entries, ...entries] };
   assertArchivable(projectDir, files, config);
+  const archiveState = resolveStatePath(projectDir, 'archive');
   commitFileTransaction([
-    { path: resolve(projectDir, MANIFEST_PATH), content: `${JSON.stringify(next, null, 2)}\n` },
+    { path: archiveState.abs, content: `${JSON.stringify(next, null, 2)}\n` },
     ...files.map(file => ({ path: resolve(projectDir, file), content: null })),
   ], {
     validate: () => {
@@ -293,9 +315,9 @@ function writeArchive(projectDir, config, flags) {
     .filter(path => path !== '.')
     .sort((a, b) => b.length - a.length);
   for (const directory of directories) {
-    try { rmSync(resolve(projectDir, directory)); } catch { /* non-empty directories remain */ }
+    try { rmdirSync(resolve(projectDir, directory)); } catch { /* non-empty directories remain */ }
   }
-  return { status: 'ARCHIVED', strategy: 'git-history', manifest: MANIFEST_PATH, entries };
+  return { status: 'ARCHIVED', strategy: 'git-history', manifest: archiveState.rel, entries };
 }
 
 function printText(result) {
@@ -320,12 +342,13 @@ function printText(result) {
 export function runArchive(projectDir, config, flags = {}) {
   try {
     const root = repositoryRoot(projectDir);
+    const archiveRel = resolveStatePath(root, 'archive').rel;
     const result = flags.write
       ? writeArchive(root, config, flags)
       : {
           status: 'PLAN',
           strategy: 'git-history',
-          manifest: MANIFEST_PATH,
+          manifest: archiveRel,
           ...scanDocumentLifecycle(root, config),
         };
     if (result.status === 'PLAN' && result.coverage.status !== 'complete') {

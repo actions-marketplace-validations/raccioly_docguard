@@ -12,19 +12,20 @@
  * @req SC-P4-003 — kebab-case severity keys in .docguard.json work
  * @req SC-P4-004 — non-validator keys in config are left untouched
  */
+import { makeTempDir } from './helpers/temp-dir.mjs';
 import { describe, it, afterEach } from 'node:test';
 import { strict as assert } from 'node:assert';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+
 import { fixtureGit } from './helpers/git.mjs';
 // @implements docguard.test-git-hermeticity#FR-001: this file's fixture git goes through the helper.
 
 const CLI = join(process.cwd(), 'cli/docguard.mjs');
 
 function makeRepo(configOverrides) {
-  const dir = mkdtempSync(join(tmpdir(), 'docguard-naming-'));
+  const dir = makeTempDir('docguard-naming-');
   mkdirSync(join(dir, 'docs-canonical'));
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 't', version: '0.0.1' }));
   writeFileSync(join(dir, 'docs-canonical/ARCHITECTURE.md'), '# A\nstub.\n');
@@ -32,7 +33,7 @@ function makeRepo(configOverrides) {
   writeFileSync(join(dir, 'AGENTS.md'), '# Agents\n');
   writeFileSync(join(dir, 'DRIFT-LOG.md'), '# Drift\n');
   writeFileSync(join(dir, '.docguard.json'), JSON.stringify({
-    projectName: 't', profile: 'starter', version: '0.5', ...configOverrides,
+    projectName: 't', profile: 'starter', version: '0.5', enforcement: 'standard', ...configOverrides,
   }, null, 2));
   const env = { ...process.env };
   fixtureGit(dir, ['init', '-q'], { env });

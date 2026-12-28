@@ -4,11 +4,12 @@
  * @req docguard.release-dispatch-window#FR-003
  * @req docguard.release-dispatch-window#SC-001
  */
+import { makeTempDir } from './helpers/temp-dir.mjs';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+
 import { join } from 'node:path';
 import {
   evaluateReleaseCandidate,
@@ -156,7 +157,7 @@ describe('scheduled release workflow', () => {
   });
 
   it('validates the real workspace diff and rejects an unexpected path', () => {
-    const root = mkdtempSync(join(tmpdir(), 'docguard-release-candidate-'));
+    const root = makeTempDir('docguard-release-candidate-');
     const writeVersion = version => {
       writeFileSync(join(root, 'package.json'), JSON.stringify({ version }));
       writeFileSync(join(root, 'package-lock.json'), JSON.stringify({ version, packages: { '': { version } } }));
@@ -225,9 +226,9 @@ describe('scheduled release workflow', () => {
     const uses = [...workflow.matchAll(/uses:\s*([^@\s]+)@([^\s]+)/g)];
     const reviewed = {
       'actions/checkout': '3d3c42e5aac5ba805825da76410c181273ba90b1',
-      'actions/setup-node': '820762786026740c76f36085b0efc47a31fe5020',
-      'actions/upload-artifact': '043fb46d1a93c77aae656e7c1c64a875d1fc6a0a',
-      'actions/download-artifact': '3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c',
+      'actions/setup-node': '8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce',
+      'actions/upload-artifact': 'cf430e030ddbb5b0abf93d22962f4752f3646cd9',
+      'actions/download-artifact': '9000827ccba6bdab643e8b6fd33ac0654aef8333',
     };
     assert.ok(uses.length > 0);
     for (const [, action, revision] of uses) assert.equal(revision, reviewed[action], `${action} is pinned to its reviewed SHA`);

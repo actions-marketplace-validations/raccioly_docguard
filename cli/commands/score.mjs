@@ -1,4 +1,4 @@
-import { applyDocRoles, remapDocPath, resolveDocRole } from '../shared-doc-roles.mjs';
+import { applyDocRoles, resolveDocPath, resolveDocRole } from '../shared-doc-roles.mjs';
 /**
  * @implements docguard.evidence-scoped-verification#FR-012
  * Score Command — Calculate CDD maturity score (0-100)
@@ -6,25 +6,30 @@ import { applyDocRoles, remapDocPath, resolveDocRole } from '../shared-doc-roles
  */
 
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { basename, resolve, join, extname } from 'node:path';
+import { basename, resolve, join, extname, relative, sep } from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { c, docHasSection } from '../shared.mjs';
+import { c, sectionState } from '../shared.mjs';
+import { labelContext, unreleasedState } from '../shared-labels.mjs';
+import { documentLanguage } from '../shared-doc-language.mjs';
 import { isUneditedScaffold } from '../shared-scaffold.mjs';
 import { validateSecurity } from '../validators/security.mjs';
 import { runGuardInternal } from './guard.mjs';
 import { extractSemanticClaims } from '../scanners/semantic-claims.mjs';
 import { assessAgentReadability } from '../scanners/agent-readability.mjs';
 import { loadHistory, sparkline } from '../writers/history.mjs';
-import { listCanonicalDocs } from '../shared-ignore.mjs';
+import { listCanonicalDocs, walkFiles } from '../shared-ignore.mjs';
+import { TEST_LOCATIONS } from '../shared-file-kind.mjs';
 import { coverSemanticClaims, evaluateEvidence } from '../evidence/evaluate.mjs';
 import { anchorGranularity } from '../scanners/anchors.mjs';
+import { computeDoraEvidence } from './score-dora.mjs';
+import { requiredSectionMap } from '../authoring-contract.mjs';
 
 /**
  * Detect whether the project configures a test runner (the "Check 3" of the
  * testing score). Extracted as an exported seam so it's unit-testable without
  * the full score pipeline.
  *
- * Recognises, in order: standalone config files; pytest config inside
+ * Recognizes, in order: standalone config files; pytest config inside
  * pyproject.toml / tox.ini; node:test via projectTypeConfig or scripts.test;
  * a `scripts.test` that invokes a known runner; Vitest configured INSIDE
  * vite.config.* (field report #3 — `vitest/config` import or a `test:` block);
@@ -211,6 +216,9 @@ export function runScore(projectDir, config, flags) {
       };
     }
     if (granularity) result.anchorGranularity = { ...granularity, info: 'How precisely requirement tags anchor; information only, not part of the score.' };
+    // docguard.dora-evidence#FR-001: display-only, and absent without the flag.
+    if (flags.dora) result.dora = computeDoraEvidence(projectDir, config, { scores, agentRead: assessAgentReadability(projectDir, config) });
+    if (flags.alcoa) result.alcoa = computeAlcoaCompliance(projectDir, config, scores);
     console.log(JSON.stringify(result, null, 2));
     return;
   }
@@ -317,34 +325,37 @@ export function runScore(projectDir, config, flags) {
   }
 
   // ── ALCOA+ Compliance Scoring ──
-  // Maps existing validators to the 9 ALCOA+ attributes (FDA data integrity framework)
-  // Always shown — gives enterprise positioning value
+  // Computed for JSON/report/MCP; in human text output, full table is shown
+  // under `--alcoa` or the `enterprise` profile so everyday score stays focused.
   const alcoa = computeAlcoaCompliance(projectDir, config, scores);
+  if (flags.alcoa || config.profile === 'enterprise') {
+    console.log(`  ${c.bold}🏛️  ALCOA+ Compliance${c.reset} ${c.dim}(FDA Data Integrity Framework)${c.reset}`);
+    console.log(`  ${c.dim}─────────────────────────────────${c.reset}`);
 
-  console.log(`  ${c.bold}🏛️  ALCOA+ Compliance${c.reset} ${c.dim}(FDA Data Integrity Framework)${c.reset}`);
-  console.log(`  ${c.dim}─────────────────────────────────${c.reset}`);
-
-  for (const attr of alcoa.attributes) {
-    // `unverified` is a third state: not a green pass, but not a red gap either —
-    // "checked the structure, can't confirm the facts." Render it neutrally (🔍,
-    // cyan) so it reads as a to-do, not a failure.
-    const unverified = attr.status === 'unverified';
-    const icon = attr.met ? `${c.green}✅` : unverified ? `${c.cyan}🔍` : `${c.yellow}⚠️`;
-    const tone = attr.met ? c.green : unverified ? c.cyan : c.yellow;
-    const body = attr.met ? attr.evidence : attr.gap;
-    console.log(`  ${icon} ${attr.name.padEnd(16)}${c.reset} — ${tone}${body}${c.reset}`);
-    if (!attr.met && attr.fix) {
-      const verb = unverified ? 'Verify' : 'Fix';
-      console.log(`  ${c.dim}     ${verb}: ${attr.fix}${c.reset}`);
+    for (const attr of alcoa.attributes) {
+      // `unverified` is a third state: not a green pass, but not a red gap either —
+      // "checked the structure, can't confirm the facts." Render it neutrally (🔍,
+      // cyan) so it reads as a to-do, not a failure.
+      const unverified = attr.status === 'unverified';
+      const icon = attr.met ? `${c.green}✅` : unverified ? `${c.cyan}🔍` : `${c.yellow}⚠️`;
+      const tone = attr.met ? c.green : unverified ? c.cyan : c.yellow;
+      const body = attr.met ? attr.evidence : attr.gap;
+      console.log(`  ${icon} ${attr.name.padEnd(16)}${c.reset} — ${tone}${body}${c.reset}`);
+      if (!attr.met && attr.fix) {
+        const verb = unverified ? 'Verify' : 'Fix';
+        console.log(`  ${c.dim}     ${verb}: ${attr.fix}${c.reset}`);
+      }
     }
-  }
 
-  const alcoaColor = alcoa.score >= 78 ? c.green : alcoa.score >= 56 ? c.yellow : c.red;
-  console.log(`\n  ${alcoaColor}${c.bold}ALCOA+ Score: ${alcoa.score}% (${alcoa.met}/${alcoa.total} attributes)${c.reset}`);
-  if (alcoa.met < alcoa.total) {
-    console.log(`  ${c.dim}${alcoa.total - alcoa.met} action(s) needed for full compliance${c.reset}`);
+    const alcoaColor = alcoa.score >= 78 ? c.green : alcoa.score >= 56 ? c.yellow : c.red;
+    console.log(`\n  ${alcoaColor}${c.bold}ALCOA+ Score: ${alcoa.score}% (${alcoa.met}/${alcoa.total} attributes)${c.reset}`);
+    if (alcoa.met < alcoa.total) {
+      console.log(`  ${c.dim}${alcoa.total - alcoa.met} action(s) needed for full compliance${c.reset}`);
+    }
+    console.log('');
+  } else {
+    console.log(`  ${c.dim}Compliance: ALCOA+ ${alcoa.score}% (${alcoa.met}/${alcoa.total}) — run \`docguard score --alcoa\` for full breakdown${c.reset}\n`);
   }
-  console.log('');
 
   // ── Agent Readability (v0.29) ──
   // Display-only, like ALCOA+ — never feeds the gating CDD grade. Answers the
@@ -362,10 +373,35 @@ export function runScore(projectDir, config, flags) {
   console.log(`\n  ${arColor}${c.bold}Agent Readability: ${agentRead.score}% (${agentRead.grade})${c.reset}`);
   console.log('');
 
+  // ── DORA (--dora, docguard.dora-evidence#FR-001) ──
+  // Display-only, like ALCOA+: DORA measures these by survey; this is the
+  // repository evidence beside it, never part of the CDD grade.
+  if (flags.dora) renderDora(computeDoraEvidence(projectDir, config, { scores, agentRead }));
+
   // Badge snippet
   const bColor = totalScore >= 90 ? 'brightgreen' : totalScore >= 80 ? 'green' : totalScore >= 70 ? 'yellowgreen' : totalScore >= 60 ? 'yellow' : totalScore >= 50 ? 'orange' : 'red';
   const badgeUrl = `https://img.shields.io/badge/CDD_Score-${totalScore}%2F100_(${grade})-${bColor}`;
   console.log(`  ${c.dim}📎 Badge: ![CDD Score](${badgeUrl})${c.reset}\n`);
+}
+
+function renderDora(dora) {
+  const icon = i => (i.score === null ? `${c.dim}–` : i.score >= 75 ? `${c.green}✅` : i.score >= 50 ? `${c.yellow}⚠️` : `${c.red}❌`);
+  const row = i => {
+    const score = i.score === null ? 'n/a' : `${i.score}%`;
+    console.log(`  ${icon(i)} ${i.label.padEnd(30)}${c.reset} ${String(score).padStart(4)}  ${c.dim}${i.measure}${c.reset}`);
+    const detail = i.measure === 'survey-only' ? i.evidence[0] : i.score === null ? i.reason || i.evidence[0] : i.evidence[0];
+    if (detail) console.log(`  ${c.dim}     ${detail}${c.reset}`);
+    if (i.improve && i.score !== null && i.score < 75) console.log(`  ${c.dim}     Improve: ${i.improve}${c.reset}`);
+  };
+  console.log(`  ${c.bold}📐 DORA Documentation Quality${c.reset} ${c.dim}(repository evidence for DORA's eight survey items)${c.reset}`);
+  console.log(`  ${c.dim}─────────────────────────────────${c.reset}`);
+  dora.documentation.forEach(row);
+  console.log(`\n  ${c.bold}Documentation quality evidence: ${dora.documentationScore ?? 'n/a'}${dora.documentationScore === null ? '' : '%'}${c.reset}\n`);
+  console.log(`  ${c.bold}🤖 DORA AI Capabilities${c.reset} ${c.dim}(what a repository can show)${c.reset}`);
+  console.log(`  ${c.dim}─────────────────────────────────${c.reset}`);
+  dora.ai.forEach(row);
+  console.log(`\n  ${c.dim}${dora.caveat}${c.reset}`);
+  console.log(`  ${c.dim}Source: ${dora.source.documentationQuality}${c.reset}\n`);
 }
 
 /**
@@ -460,6 +496,28 @@ export function buildScoreAssurance(projectDir, config) {
  * Exported for `docguard report` — the evidence bundle embeds the same
  * ALCOA+ table the score display renders, from one computation.
  */
+/**
+ * The canonical documents ALCOA+ reads: the canonical tree (with explicit
+ * `docs.roles`) plus every existing Markdown entry of
+ * `requiredFiles.canonical`, so a project that keeps them elsewhere is not
+ * scored against an empty set (issue 625).
+ *
+ * @implements docguard.configured-canonical-paths#FR-003
+ */
+function alcoaCanonicalDocs(projectDir, config = {}) {
+  const docs = listCanonicalDocs(projectDir);
+  const seen = new Set(docs.map(d => d.abs));
+  for (const rel of config?.requiredFiles?.canonical || []) {
+    if (typeof rel !== 'string' || !rel.toLowerCase().endsWith('.md')) continue;
+    const abs = resolve(projectDir, rel);
+    if (seen.has(abs) || !abs.startsWith(resolve(projectDir) + sep)) continue;
+    try { if (!statSync(abs).isFile()) continue; } catch { continue; }
+    seen.add(abs);
+    docs.push({ abs, rel: rel.replace(/\\/g, '/') });
+  }
+  return docs;
+}
+
 export function computeAlcoaCompliance(projectDir, config, scores) {
   const attributes = [];
 
@@ -468,7 +526,7 @@ export function computeAlcoaCompliance(projectDir, config, scores) {
   const docsDir = resolve(projectDir, 'docs-canonical');
   // Recursive — a nested canonical tree is still the canonical tree. A flat
   // read scored ALCOA against an empty doc set on those projects.
-  const canonicalDocs = listCanonicalDocs(projectDir);
+  const canonicalDocs = alcoaCanonicalDocs(projectDir, config);
   let hasReviewedMeta = false;
   for (const doc of canonicalDocs) {
     try {
@@ -518,12 +576,14 @@ export function computeAlcoaCompliance(projectDir, config, scores) {
   });
 
   // 4. Original — Are docs stored as originals (not copies)?
-  const hasCanonicalDir = existsSync(docsDir);
+  // docguard.configured-canonical-paths#FR-003: canonical documents kept
+  // outside docs-canonical/ and listed in requiredFiles.canonical count.
+  const hasCanonicalDir = existsSync(docsDir) || canonicalDocs.length > 0;
   attributes.push({
     name: 'Original',
     met: hasCanonicalDir,
     evidence: hasCanonicalDir ? 'Canonical docs present as markdown originals' : null,
-    gap: !hasCanonicalDir ? 'No docs-canonical/ directory found' : null,
+    gap: !hasCanonicalDir ? 'No canonical documents found (docs-canonical/ or requiredFiles.canonical)' : null,
     fix: !hasCanonicalDir ? 'Run docguard init to create canonical documentation' : null,
   });
 
@@ -613,7 +673,7 @@ export function computeAlcoaCompliance(projectDir, config, scores) {
     name: 'Available',
     met: available,
     evidence: available ? 'Docs in plain markdown — no vendor lock-in, universally accessible' : null,
-    gap: !available ? 'No docs directory found' : null,
+    gap: !available ? 'No canonical documents found' : null,
     fix: !available ? 'Run docguard init to create accessible documentation' : null,
   });
 
@@ -686,20 +746,20 @@ function calcStructureScore(dir, config) {
 }
 
 function calcDocQualityScore(dir, config) {
-  const checks = {
-    'docs-canonical/ARCHITECTURE.md': ['## System Overview', '## Component Map', '## Tech Stack'],
-    'docs-canonical/DATA-MODEL.md': ['## Entities'],
-    'docs-canonical/SECURITY.md': ['## Authentication', '## Secrets Management'],
-    'docs-canonical/TEST-SPEC.md': ['## Test Categories', '## Coverage Rules'],
-    'docs-canonical/ENVIRONMENT.md': ['## Environment Variables', '## Setup Steps'],
-  };
-
+  // docguard.authoring-contract#FR-002: the sections STR003 requires, with
+  // its project-type exemptions; a separate list here had drifted from it.
+  const checks = requiredSectionMap(config.projectTypeConfig || {});
+  // spec 104: the same resolver as STR003. A section that cannot be judged for
+  // the document's language is left out of the numerator and the denominator, so
+  // a skip never lowers a score and never raises one.
   let found = 0;
   let total = 0;
   const failures = []; // Track specific failures for actionable suggestions
 
   for (const [defaultFile, sections] of Object.entries(checks)) {
-    const file = remapDocPath(config, defaultFile);
+    // docguard.configured-canonical-paths#FR-001: the document the role reads,
+    // including a same-named entry of requiredFiles.canonical (issue 625).
+    const file = resolveDocPath(dir, config, defaultFile);
     const fullPath = resolve(dir, file);
     if (!existsSync(fullPath)) {
       failures.push({ file, issue: 'file missing' });
@@ -707,7 +767,9 @@ function calcDocQualityScore(dir, config) {
     }
 
     const content = readFileSync(fullPath, 'utf-8');
-    const docName = file.replace('docs-canonical/', '').replace('.md', '').toLowerCase();
+    const docName = basename(defaultFile, '.md').toLowerCase();
+    // spec 104 FR-021: the document's own language (its name) over `docs.language`, as STR003 reads it.
+    const labels = documentLanguage(config, file);
 
     // An unedited scaffold has no sections or content to count: every one of
     // its checks fails, so a blank template is not scored as readable
@@ -720,11 +782,13 @@ function calcDocQualityScore(dir, config) {
     }
 
     for (const section of sections) {
-      total++;
       // v0.24: synonym/number-tolerant (docHasSection) so arc42/C4 headings
       // count — was a literal substring check that flagged equivalent sections
       // as missing, making structured docs score worse than the skeleton.
-      if (docHasSection(content, section)) {
+      const state = sectionState(content, section, labels);
+      if (state === 'unsupported') continue;
+      total++;
+      if (state === 'present') {
         found++;
       } else {
         failures.push({ file, issue: `missing section: ${section}`, fixCmd: `docguard fix --doc ${docName}` });
@@ -751,8 +815,7 @@ function calcTestingScore(dir, config) {
 
   // ── Check 1: Test files exist (40 pts) ──
   // Check top-level test directories
-  const testDirs = ['tests', 'test', '__tests__', 'spec', 'e2e'];
-  const hasTopLevelTestDir = testDirs.some(d => existsSync(resolve(dir, d)));
+  const hasTopLevelTestDir = TEST_LOCATIONS.some(d => existsSync(resolve(dir, d)));
 
   // Check co-located tests: **/__tests__/ and **/*.test.* / **/*.spec.*
   // Scan ALL common source roots — not just src/, also backend/, packages/, etc.
@@ -860,12 +923,11 @@ function findColocatedTests(dir) {
   // Scan these common source roots for co-located tests
   // Includes backend/, server/ for monorepo-style projects (e.g., backend/src/__tests__/)
   const sourceRoots = ['src', 'app', 'lib', 'packages', 'modules', 'backend', 'server'];
-  const ignoreSet = new Set(['node_modules', '.git', 'dist', 'build', '.next', 'coverage', '.cache']);
 
   for (const root of sourceRoots) {
     const rootDir = resolve(dir, root);
     if (!existsSync(rootDir)) continue;
-    if (walkForTests(rootDir, ignoreSet)) return true;
+    if (hasTests(rootDir, dir)) return true;
   }
 
   // Also check root-level for *.test.* files (some projects put tests at root)
@@ -879,24 +941,18 @@ function findColocatedTests(dir) {
   return false;
 }
 
-/** Recursively walk a dir looking for test files. Returns true as soon as one is found. */
-function walkForTests(d, ignoreSet) {
-  let entries;
-  try { entries = readdirSync(d); } catch { return false; }
-  for (const entry of entries) {
-    if (ignoreSet.has(entry) || entry.startsWith('.')) continue;
-    const full = join(d, entry);
-    try {
-      const s = statSync(full);
-      if (s.isDirectory()) {
-        if (entry === '__tests__' || entry === '__test__') return true;
-        if (walkForTests(full, ignoreSet)) return true;
-      } else {
-        if (/\.(test|spec)\.[^.]+$/.test(entry)) return true;
-      }
-    } catch { continue; }
-  }
-  return false;
+/**
+ * Does the tree below `d` hold a test file (`*.test.*`, `*.spec.*`) or a file inside a `__tests__` / `__test__`
+ * folder? The shared walker skips build output, package caches, dot entries and nested checkouts.
+ */
+function hasTests(d, projectDir) {
+  let found = false;
+  walkFiles(d, (full) => {
+    if (found) return;
+    const rel = full.slice(d.length + 1).split(sep).join('/');
+    if (/\.(test|spec)\.[^.]+$/.test(rel.slice(rel.lastIndexOf('/') + 1)) || /(^|\/)__tests?__\//.test(rel)) found = true;
+  }, { root: projectDir });
+  return found;
 }
 
 function calcSecurityScore(dir, config) {
@@ -1022,12 +1078,17 @@ function calcChangelogScore(dir, config) {
   const failures = [];
   const content = readFileSync(path, 'utf-8');
 
-  if (content.includes('[Unreleased]') || content.includes('[unreleased]')) score += 30;
-  else failures.push({ issue: 'no [Unreleased] section' });
+  // The `unreleased` label is read through the registry (spec 104 FR-012). A
+  // language with no built-in set cannot judge it: the 30 points leave the
+  // numerator and the denominator alike, so a skip neither raises nor lowers it.
+  const unreleased = unreleasedState(content, labelContext(config));
+  if (unreleased === 'present') score += 30;
+  else if (unreleased === 'missing') failures.push({ issue: 'no [Unreleased] section' });
+  const possible = unreleased === 'unsupported' ? 70 : 100;
   if (/## \[[\d.]+\]/.test(content)) score += 30;
   else failures.push({ issue: 'no versioned release headings (## [x.y.z])' });
 
-  return { score: Math.min(100, score), failures };
+  return { score: Math.min(100, possible === 100 ? score : Math.round((score / possible) * 100)), failures };
 }
 
 function calcArchitectureScore(dir, config) {
@@ -1043,15 +1104,30 @@ function calcArchitectureScore(dir, config) {
   // v0.24: heading checks are synonym/number-tolerant (docHasSection) so arc42
   // ("## 5.4 Layer boundaries") and C4 ("## Building Block View") docs score
   // their real content instead of being told to add sections they have.
-  if (docHasSection(content, '## Layer Boundaries') || docHasSection(content, '## Component Map')) score += 25;
+  // spec 104: a check the language cannot be judged for leaves both what it could
+  // earn and the total it is out of (no skip, no change of the score).
+  const labels = documentLanguage(config, relative(dir, archPath));
+  let possible = 100;
+  const heading = (...names) => {
+    const states = names.map(name => sectionState(content, name, labels));
+    return states.includes('present') ? 'present' : states.includes('unsupported') ? 'unsupported' : 'missing';
+  };
+  const layers = heading('## Layer Boundaries', '## Component Map');
+  if (layers === 'present') score += 25;
+  else if (layers === 'unsupported') possible -= 25;
   else failures.push({ issue: 'no Layer Boundaries / Component Map section' });
   if (content.includes('```mermaid') || content.includes('graph ')) score += 20;
   else failures.push({ issue: 'no architecture diagram (mermaid / graph)' });
-  if (docHasSection(content, '## External Dependencies')) score += 15;
+  const external = heading('## External Dependencies');
+  if (external === 'present') score += 15;
+  else if (external === 'unsupported') possible -= 15;
   else failures.push({ issue: 'no External Dependencies section' });
-  if (docHasSection(content, '## Revision History')) score += 10;
+  const revisions = heading('## Revision History');
+  if (revisions === 'present') score += 10;
+  else if (revisions === 'unsupported') possible -= 10;
   else failures.push({ issue: 'no Revision History section' });
 
+  if (possible !== 100) score = Math.round(score * 100 / possible);
   return { score: Math.min(100, score), failures };
 }
 
@@ -1064,7 +1140,7 @@ function renderBar(score) {
   return `${color}${'█'.repeat(filled)}${c.dim}${'░'.repeat(empty)}${c.reset}`;
 }
 
-function getGrade(score) {
+export function getGrade(score) {
   if (score >= 95) return 'A+';
   if (score >= 80) return 'A';
   if (score >= 65) return 'B';
@@ -1105,7 +1181,7 @@ function getSuggestion(category, score, details) {
   if (category === 'docQuality' && failures?.length > 0) {
     const byDoc = {};
     for (const f of failures) {
-      const doc = (f.file || '').replace('docs-canonical/', '') || 'docs';
+      const doc = f.file ? basename(f.file) : 'docs';
       if (!byDoc[doc]) byDoc[doc] = [];
       byDoc[doc].push(f.issue);
     }

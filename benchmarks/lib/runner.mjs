@@ -8,13 +8,14 @@
 
 import { createHash } from 'node:crypto';
 import {
-  cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
+  cpSync, existsSync, lstatSync, mkdirSync, readFileSync,
   readdirSync, realpathSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { makeTempDir } from '../../tests/helpers/temp-dir.mjs';
 import { loadBenchmarkManifest, safeRelativePath } from './manifest.mjs';
 import { calculateMetrics } from './metrics.mjs';
 
@@ -115,6 +116,22 @@ function invokeGuard(projectDir) {
   return { report, exitCode: result.status, durationMs };
 }
 
+/**
+ * The benchmark measures detectors, not an enforcement mode, and its reviewed baseline was
+ * measured under the pre-strict behavior (spec 097). A case project that has a configuration and
+ * does not choose a mode gets `"enforcement": "standard"` written into that file, exactly as an
+ * adopter who keeps the lower mode would write it. `configDigest` is taken from the manifest's
+ * `config`, before this key, so the reviewed baseline's definition fields do not move.
+ */
+function pinStandardEnforcement(projectDir) {
+  const configPath = join(projectDir, '.docguard.json');
+  if (!existsSync(configPath) || lstatSync(configPath).isSymbolicLink()) return;
+  let config;
+  try { config = JSON.parse(readFileSync(configPath, 'utf8')); } catch { return; }
+  if (!config || typeof config !== 'object' || config.enforcement !== undefined) return;
+  writeFileSync(configPath, `${JSON.stringify({ ...config, enforcement: 'standard' }, null, 2)}\n`, 'utf8');
+}
+
 function materializeCase(item, manifestDir, runRoot, sourceCache) {
   const destination = join(runRoot, item.id);
   if (item.source.kind === 'fixture') {
@@ -142,6 +159,7 @@ function materializeCase(item, manifestDir, runRoot, sourceCache) {
     if (existsSync(configPath) && lstatSync(configPath).isSymbolicLink()) throw new Error('Benchmark config target cannot be a symlink.');
     writeFileSync(configPath, `${JSON.stringify(item.config, null, 2)}\n`, 'utf8');
   }
+  pinStandardEnforcement(destination);
   return destination;
 }
 
@@ -204,7 +222,7 @@ export function runBenchmark({
   if (!existsSync(requestedParent) || lstatSync(requestedParent).isSymbolicLink() || !statSync(requestedParent).isDirectory()) {
     throw new Error('Benchmark temporary parent must be an existing non-symlink directory.');
   }
-  const runRoot = mkdtempSync(join(realpathSync(requestedParent), 'docguard-benchmark-'));
+  const runRoot = makeTempDir('docguard-benchmark-', undefined, { parent: realpathSync(requestedParent), keep });
   const coreCases = [];
   const observations = [];
   const sourceCache = new Map();

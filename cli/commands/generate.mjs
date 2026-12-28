@@ -17,6 +17,7 @@ import { resolve, extname, basename, relative } from 'node:path';
 import { c } from '../shared.mjs';
 import { runGenerateAsBuilt } from './generate-as-built.mjs';
 import { walkFiles as sharedWalkFiles } from '../shared-ignore.mjs';
+import { TEST_LOCATIONS } from '../shared-file-kind.mjs';
 import { detectDocTools } from '../scanners/doc-tools.mjs';
 import { scanRoutesDeep } from '../scanners/routes.mjs';
 import { scanSchemasDeep } from '../scanners/schemas.mjs';
@@ -28,24 +29,18 @@ import { detectCodeTechnologies } from '../scanners/tech-stack.mjs';
 import { detectRouteFramework } from '../validators/api-surface.mjs';
 import { collectCodeTests } from '../validators/docs-diff.mjs';
 import { assertOwnedCodeSection, getSection, replaceSection, upsertSection } from '../writers/sections.mjs';
+import { labelContext } from '../shared-labels.mjs';
 import { registerGeneratedCanonicalDocs, surfaceConfidence, writeOwnedSections } from '../writers/generate-io.mjs';
-import { detectProjectProfile } from '../scanners/project-type.mjs';
+import { detectProjectProfile, detectEcosystems, NO_ROUTE_READER } from '../scanners/project-type.mjs';
 import {
   generateArchitecture, generateApiReference, generateDataModel,
   generateEnvironment, generateTestSpec, generateSecurity, generateRootFiles,
 } from '../writers/doc-generators.mjs';
 import { readAgentSurface, commandHint } from '../agent-surface.mjs';
+import { codeExtensions } from '../shared-languages.mjs';
 
-const IGNORE_DIRS = new Set([
-  'node_modules', '.git', '.next', 'dist', 'build', 'coverage',
-  '.cache', '__pycache__', '.venv', 'vendor', '.turbo', '.vercel',
-  '.amplify-hosting', '.serverless',
-]);
-
-const CODE_EXTENSIONS = new Set([
-  '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx',
-  '.py', '.java', '.go', '.rs', '.rb', '.php', '.cs',
-]);
+// One language list for every scanner (specs/107-language-registry): every programming language.
+const CODE_EXTENSIONS = codeExtensions();
 
 /**
  * `docguard generate --plan` — AI-powered Generate.
@@ -123,6 +118,10 @@ export function runGeneratePlan(projectDir, config, flags) {
   // --write: scaffold the skeleton docs with code sections + agent-task placeholders.
   if (flags.write) {
     let wrote = 0;
+    // spec 104 D7: the host heading is found through the resolver, and a heading
+    // that has to be written is written in the project's language, never in English.
+    const labels = labelContext(config);
+    const unwritten = [];
     for (const doc of plan.docs) {
       const full = resolve(projectDir, doc.path);
       const title = basename(doc.path, '.md').replace(/-/g, ' ');
@@ -140,7 +139,7 @@ export function runGeneratePlan(projectDir, config, flags) {
           // docguard.generated-docs-consistency#FR-009: a human section is
           // insert-only — re-running the plan used to replace an agent's prose
           // with the task placeholder. A pinned code section is hand-kept, as
-          // `sync` already honours.
+          // `sync` already honors.
           if (sec.source !== 'code' || existing.attrs?.pinned !== undefined) continue;
           content = replaceSection(content, sec.id, sec.body).content;
           continue;
@@ -152,11 +151,13 @@ export function runGeneratePlan(projectDir, config, flags) {
         // A section with a heading is titled (FR-003); one without continues
         // the section before it.
         const position = !sec.heading && prior ? `after:${prior}` : 'end';
-        content = upsertSection(content, sec.id, body, { source: sec.source, heading: sec.heading || null, position }).content;
+        const upserted = upsertSection(content, sec.id, body, { source: sec.source, heading: sec.heading || null, position, labels });
+        content = upserted.content;
+        if (upserted.languageNotSupported) unwritten.push({ doc: doc.path, heading: upserted.languageNotSupported });
       }
       // writeOwnedSections creates the parent dir (docs-implementation/ may not
       // exist yet) and keeps a .bak only when a byte a person owns would change.
-      writeOwnedSections(full, before, content);
+      writeOwnedSections(full, before, content, { projectDir });
       wrote++;
     }
     // B7: register the scaffolded canonical docs so guard doesn't flag them.
@@ -168,6 +169,9 @@ export function runGeneratePlan(projectDir, config, flags) {
     }
     for (const note of plan.notes || []) {
       console.log(`  ${c.yellow}ℹ️  ${note}${c.reset}`);
+    }
+    for (const { doc, heading } of unwritten) {
+      console.log(`  ${c.yellow}ℹ️  language-not-supported: ${doc}: wrote the "${heading}" block without a heading, because docs.language "${labels.tag}" has no heading for it. Put <!-- docguard:heading <id> --> under the heading you want, or add it to docs.labelAliases.${c.reset}`);
     }
     console.log(`  ${c.dim}Now have your AI agent write the prose sections (${c.cyan}${commandHint(projectDir, readAgentSurface(projectDir), 'fix', '--doc <name>')}${c.dim} gives the prompt), then ${c.cyan}docguard guard${c.dim}.${c.reset}\n`);
     return;
@@ -208,6 +212,17 @@ export function runGeneratePlan(projectDir, config, flags) {
   console.log(`\n  ${c.dim}Scaffold the skeleton: ${c.cyan}docguard generate --plan --write${c.dim} · Machine manifest: ${c.cyan}--plan --format json${c.reset}\n`);
 }
 
+// `generate --doc <name>` names, with the aliases `fix --doc` accepts.
+const GENERATE_DOC_ROLES = {
+  __proto__: null,
+  architecture: 'architecture',
+  'api-reference': 'apiReference', api: 'apiReference', apireference: 'apiReference',
+  'data-model': 'dataModel', datamodel: 'dataModel',
+  environment: 'environment', env: 'environment',
+  'test-spec': 'testSpec', testspec: 'testSpec',
+  security: 'security',
+};
+
 export function runGenerate(projectDir, config, flags) {
   // --spec <area>: an as-built Spec Kit spec for one area (specs/024-as-built-specs).
   if (flags.spec) {
@@ -220,6 +235,16 @@ export function runGenerate(projectDir, config, flags) {
     return runGeneratePlan(projectDir, config, flags);
   }
 
+  // --doc <name>: generate that one canonical document and nothing else.
+  const only = flags.doc ? GENERATE_DOC_ROLES[String(flags.doc).toLowerCase().replace(/\.md$/, '')] : null;
+  if (flags.doc && !only) {
+    console.error(`${c.red}Unknown document: ${flags.doc}${c.reset}`);
+    console.error(`${c.dim}Available: architecture, api-reference, data-model, environment, test-spec, security${c.reset}`);
+    process.exitCode = 1;
+    return;
+  }
+  const wants = role => !only || only === role;
+
   console.log(`${c.bold}🔮 DocGuard Generate — ${config.projectName}${c.reset}`);
   console.log(`${c.dim}   Directory: ${projectDir}${c.reset}`);
   console.log(`${c.dim}   Scanning codebase to generate canonical documentation...${c.reset}\n`);
@@ -230,6 +255,15 @@ export function runGenerate(projectDir, config, flags) {
   for (const [category, tech] of Object.entries(stack)) {
     if (tech) console.log(`    ${c.cyan}${category}:${c.reset} ${tech}`);
   }
+  // docguard.analysis-disclosure#FR-005: a stack DocGuard has no analyzer for is named, so a zero below is not
+  // read as a measurement.
+  try {
+    for (const eco of detectEcosystems(projectDir, config)) {
+      if (eco.framework && NO_ROUTE_READER.has(eco.framework)) {
+        console.log(`    ${c.yellow}${eco.framework} (no DocGuard analyzer: its routes, components, env vars and tests are not read, so the counts below are not measurements)${c.reset}`);
+      }
+    }
+  } catch { /* detection is advisory here */ }
   console.log('');
 
   // ── 2. Detect Existing Doc Tools ──
@@ -273,8 +307,8 @@ export function runGenerate(projectDir, config, flags) {
   // Preflight every mapped whole-document target before the first generator
   // writes. Existing targets are skipped unless --force, so they do not need
   // ownership merely to run ordinary generation.
-  const candidateRoles = ['architecture', ...(deepRoutes.length > 0 ? ['apiReference'] : []),
-    'dataModel', 'environment', 'testSpec', 'security'];
+  const candidateRoles = ['architecture', ...(deepRoutes.length > 0 || only === 'apiReference' ? ['apiReference'] : []),
+    'dataModel', 'environment', 'testSpec', 'security'].filter(wants);
   const writableRoles = candidateRoles.filter(role => {
     const target = resolveDocRole(projectDir, config, role);
     return !existsSync(target) || flags.force;
@@ -283,7 +317,7 @@ export function runGenerate(projectDir, config, flags) {
 
   // ── Safety: warn if --force will overwrite existing files ──
   if (flags.force) {
-    const targetFiles = [
+    const targetFiles = only ? [docRolePath(config, only)] : [
       docRolePath(config, 'architecture'), docRolePath(config, 'apiReference'),
       docRolePath(config, 'dataModel'), docRolePath(config, 'environment'),
       docRolePath(config, 'testSpec'), docRolePath(config, 'security'),
@@ -300,43 +334,52 @@ export function runGenerate(projectDir, config, flags) {
   let skipped = 0;
 
   // Generate ARCHITECTURE.md (arc42-aligned)
-  const archResult = generateArchitecture(projectDir, config, stack, scan, flags, docTools);
-  if (archResult) { created++; } else { skipped++; }
+  if (wants('architecture')) {
+    const archResult = generateArchitecture(projectDir, config, stack, scan, flags, docTools);
+    if (archResult) { created++; } else { skipped++; }
+  }
 
   // Generate API-REFERENCE.md (NEW — from deep route scanning)
-  if (deepRoutes.length > 0) {
+  if (wants('apiReference') && (deepRoutes.length > 0 || only === 'apiReference')) {
     const apiResult = generateApiReference(projectDir, config, stack, deepRoutes, flags);
     if (apiResult) { created++; } else { skipped++; }
   }
 
   // Generate DATA-MODEL.md (enhanced with deep schema scanning)
-  const dataResult = generateDataModel(projectDir, config, stack, scan, flags, deepSchemas);
-  if (dataResult) { created++; } else { skipped++; }
+  if (wants('dataModel')) {
+    const dataResult = generateDataModel(projectDir, config, stack, scan, flags, deepSchemas);
+    if (dataResult) { created++; } else { skipped++; }
+  }
 
   // Generate ENVIRONMENT.md
-  const envResult = generateEnvironment(projectDir, config, stack, scan, flags);
-  if (envResult) { created++; } else { skipped++; }
+  if (wants('environment')) {
+    const envResult = generateEnvironment(projectDir, config, stack, scan, flags);
+    if (envResult) { created++; } else { skipped++; }
+  }
 
   // Generate TEST-SPEC.md
-  const testResult = generateTestSpec(projectDir, config, stack, scan, flags);
-  if (testResult) { created++; } else { skipped++; }
+  if (wants('testSpec')) {
+    const testResult = generateTestSpec(projectDir, config, stack, scan, flags);
+    if (testResult) { created++; } else { skipped++; }
+  }
 
   // Generate SECURITY.md
-  const secResult = generateSecurity(projectDir, config, stack, scan, flags);
-  if (secResult) { created++; } else { skipped++; }
+  if (wants('security')) {
+    const secResult = generateSecurity(projectDir, config, stack, scan, flags);
+    if (secResult) { created++; } else { skipped++; }
+  }
 
-  // Generate root files (AGENTS.md, CHANGELOG, DRIFT-LOG)
-  const rootResults = generateRootFiles(projectDir, config, stack, scan, flags, docTools);
-  created += rootResults.created;
-  skipped += rootResults.skipped;
+  // Generate root files (AGENTS.md, CHANGELOG, DRIFT-LOG); --doc writes only its document.
+  if (!only) {
+    const rootResults = generateRootFiles(projectDir, config, stack, scan, flags, docTools);
+    created += rootResults.created;
+    skipped += rootResults.skipped;
+  }
 
   // B7: keep guard coherent — register the canonical docs we emitted so the
   // traceability validator doesn't flag the generator's own output.
-  const registered = registerGeneratedCanonicalDocs(projectDir, [
-    docRolePath(config, 'architecture'), docRolePath(config, 'apiReference'),
-    docRolePath(config, 'dataModel'), docRolePath(config, 'environment'),
-    docRolePath(config, 'testSpec'), docRolePath(config, 'security'),
-  ]);
+  const registered = registerGeneratedCanonicalDocs(projectDir, (only ? [only] : ['architecture', 'apiReference', 'dataModel', 'environment', 'testSpec', 'security'])
+    .map(role => docRolePath(config, role)));
 
   console.log(`\n${c.bold}  ─────────────────────────────────────${c.reset}`);
   console.log(`  ${c.green}Generated: ${created}${c.reset}  Skipped: ${skipped} (already exist)`);
@@ -541,7 +584,7 @@ function scanServices(dir, scan) {
 
 function scanTests(dir, scan) {
   // Find tests — top-level test dirs
-  ['tests', 'test', '__tests__', 'spec', 'e2e'].forEach(testDir => {
+  TEST_LOCATIONS.forEach(testDir => {
     const fullDir = resolve(dir, testDir);
     if (existsSync(fullDir)) {
       const files = getFilesRecursive(fullDir);
@@ -644,11 +687,11 @@ function countFilesAndLines(dir, scan) {
 function walkDir(dir, callback) {
   sharedWalkFiles(dir, (fullPath) => {
     if (CODE_EXTENSIONS.has(extname(fullPath))) callback(fullPath);
-  }, { ignoreDirs: IGNORE_DIRS });
+  });
 }
 
 function getFilesRecursive(dir) {
   const results = [];
-  sharedWalkFiles(dir, (fullPath) => results.push(fullPath), { ignoreDirs: IGNORE_DIRS });
+  sharedWalkFiles(dir, (fullPath) => results.push(fullPath));
   return results;
 }

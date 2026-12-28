@@ -25,12 +25,13 @@
  * @req docguard.adoption-workflow-integrity#FR-010
  * @req docs-canonical/REQUIREMENTS.md#NFR-004
  */
+import { makeTempDir } from './helpers/temp-dir.mjs';
 import { describe, it, afterEach } from 'node:test';
 import { strict as assert } from 'node:assert';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, existsSync, readdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync, existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+
 import { fixtureGit } from './helpers/git.mjs';
 
 // Skip if NPM_PACK_SMOKE=0 — opt-out only. By default this runs in regular
@@ -38,7 +39,7 @@ import { fixtureGit } from './helpers/git.mjs';
 const SKIP = process.env.NPM_PACK_SMOKE === '0';
 
 function tmp(prefix) {
-  return mkdtempSync(join(tmpdir(), `docguard-pack-${prefix}-`));
+  return makeTempDir(`docguard-pack-${prefix}-`);
 }
 
 describe('npm pack smoke', { skip: SKIP }, () => {
@@ -88,8 +89,9 @@ describe('npm pack smoke', { skip: SKIP }, () => {
     assert.ok(existsSync(join(pkgDir, 'commands')), 'commands/ should be in the tarball');
     assert.ok(existsSync(join(pkgDir, 'extensions')), 'extensions/ should be in the tarball');
     assert.ok(existsSync(join(pkgDir, 'package.json')), 'package.json should be in the tarball');
-    assert.ok(existsSync(join(pkgDir, 'CHANGELOG.md')),
-      'README links CHANGELOG.md, so the package must ship that linked document');
+    const packedPkg = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8'));
+    assert.match(packedPkg.releaseDate || '', /^\d{4}-\d{2}-\d{2}$/,
+      'package.json should carry releaseDate when CHANGELOG.md is omitted from the tarball');
 
     // npm renders the packaged README. Every relative link in that README must
     // resolve inside the tarball; repository-only material must use an absolute
@@ -138,7 +140,7 @@ describe('npm pack smoke', { skip: SKIP }, () => {
     writeFileSync(join(fixtureDir, 'CHANGELOG.md'), '# Changelog\n## [Unreleased]\n');
     writeFileSync(join(fixtureDir, 'DRIFT-LOG.md'), '# Drift\n');
     writeFileSync(join(fixtureDir, '.docguard.json'),
-      JSON.stringify({ projectName: 'smoke', profile: 'starter', version: '0.6' }));
+      JSON.stringify({ projectName: 'smoke', profile: 'starter', version: '0.6', enforcement: 'standard' }));
     fixtureGit(fixtureDir, ['init', '-q']);
     fixtureGit(fixtureDir, ['-c', 'user.email=t@t', '-c', 'user.name=t', 'add', '-A']);
     fixtureGit(fixtureDir, ['-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '-m', 'init']);

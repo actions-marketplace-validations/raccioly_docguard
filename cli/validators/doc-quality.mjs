@@ -16,14 +16,54 @@
  *   cells as "long sentences"), this version extracts ONLY actual prose
  *   paragraphs. Docs that are mostly tables/code skip readability scoring.
  *
+ * Documents in another language (spec 104, Stage 3): the English word lists,
+ * morphology and syllable counter cannot judge them. For a document whose
+ * language is not English (`docs.language`, or its own name) passive voice and
+ * both Flesch scores are skipped. The closed-class metrics (compound, pronouns,
+ * negation, conditional) run for Portuguese and Spanish, whose word lists a
+ * native speaker reviewed on 2026-11-17 (task T033, cli/shared-prose-words.mjs),
+ * and are skipped for every other language. A skipped metric yields no number,
+ * no finding and no count in passed or total, and is listed in `skippedMetrics`
+ * with the reason `language-not-supported`. Sentence length still runs where the
+ * script separates words with spaces. English documents take the legacy path
+ * unchanged.
+ *
+ * Plain writing (spec 105): two more checks read each document by line with
+ * cli/shared-sentences.mjs, leaving the eight metrics above untouched.
+ *   DQ009  a sentence over the word limit (docQuality.sentenceLimit, 25; 20 in a
+ *          numbered step, docQuality.stepSentenceLimit). One finding per document
+ *          with the count and up to five `line N (W words)` pairs. Runs for every
+ *          language that separates words with spaces; listed in `skippedMetrics`
+ *          with `language-not-supported` for the others.
+ *   DQ010  a numbered step whose first word is an article, a pronoun, a modal or
+ *          auxiliary verb, or a long "-ing" word (English only; informational).
+ * Each adds one to `total` per document (DQ010 only for a document with a numbered
+ * step) and runs only for a document that has enough prose to be scored. Waivers:
+ * `<!-- docguard:ignore DQ009 -->` on a sentence's first line, and the markers
+ * `<!-- docguard:quality sentence-limit off|<n> -->` and `step-verbs off`.
+ *
  * Zero NPM runtime dependencies, and zero process execution — pure Node.js
  * built-ins reading files only.
+ *
+ * @implements docguard.document-languages#FR-017
+ * @implements docguard.document-languages#FR-018
+ * @implements docguard.glossary-and-plain-writing#FR-020
+ * @implements docguard.glossary-and-plain-writing#FR-021
+ * @implements docguard.glossary-and-plain-writing#FR-022
+ * @implements docguard.glossary-and-plain-writing#FR-023
+ * @implements docguard.glossary-and-plain-writing#FR-024
+ * @implements docguard.glossary-and-plain-writing#FR-025
  */
 
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { resolve, join, extname, relative, basename } from 'node:path';
-import { mkFinding, resultFromFindings } from '../findings.mjs';
+import { mkFinding, resultFromFindings, suppressesCode } from '../findings.mjs';
+import { contractFields } from '../shared-result-contract.mjs';
 import { listCanonicalDocs } from '../shared-ignore.mjs';
+import { LANGUAGE_NOT_SUPPORTED, separatesWords } from '../shared-labels.mjs';
+import { nonEnglishDocument } from '../shared-doc-language.mjs';
+import { proseMatchers } from '../shared-prose-words.mjs';
+import { proseSentences, numberedSteps } from '../shared-sentences.mjs';
 
 // ──── Metric Thresholds ────
 // These define "good" vs "warning" boundaries for each metric.
@@ -97,21 +137,45 @@ const TECH_VOCAB = new Set([
  *   - Has ≥55% alphabetic characters (filters out paths/URLs/symbol-heavy lines)
  *   - Has ≥5 words (fragments aren't prose)
  */
-function extractProse(content) {
+function extractProse(content, unicode = false, unspaced = false) {
   const lines = content.split('\n');
   const proseLines = [];
-  let inCodeBlock = false;
+  let fenceChar = null;
+  let fenceLen = 0;
   let inHtmlComment = false;
+  let inFrontmatter = false;
 
-  for (const rawLine of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i];
     const line = rawLine.trim();
 
-    // Track code block boundaries (``` and ````)
-    if (/^`{3,}/.test(line)) {
-      inCodeBlock = !inCodeBlock;
+    // Track YAML frontmatter at top of document
+    if (i === 0 && /^---\s*$/.test(line)) {
+      inFrontmatter = true;
       continue;
     }
-    if (inCodeBlock) continue;
+    if (inFrontmatter) {
+      if (/^(?:---|\.\.\.)\s*$/.test(line)) inFrontmatter = false;
+      continue;
+    }
+
+    // Track variable-length ``` and ~~~ code block boundaries
+    const fence = /^(`{3,}|~{3,})/.exec(line);
+    if (fence) {
+      const ch = fence[1][0];
+      const len = fence[1].length;
+      if (!fenceChar) {
+        fenceChar = ch;
+        fenceLen = len;
+        continue;
+      }
+      if (ch === fenceChar && len >= fenceLen && line.slice(len).trim() === '') {
+        fenceChar = null;
+        fenceLen = 0;
+        continue;
+      }
+    }
+    if (fenceChar) continue;
 
     // Track multi-line HTML comments
     if (line.includes('<!--') && !line.includes('-->')) {
@@ -134,11 +198,11 @@ function extractProse(content) {
     if (/^---\s*$/.test(line)) continue;                   // YAML frontmatter
     if (line.length === 0) continue;                        // Empty lines
 
-    // Clean the line: extract text from markdown formatting
+    // Clean the line: extract text from markdown formatting (images before links!)
     let cleaned = line;
+    cleaned = cleaned.replace(/!\[[^\]]*\]\([^)]*\)/g, '');        // Remove inline images first
     cleaned = cleaned.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1');   // Links → text only
     cleaned = cleaned.replace(/`[^`]+`/g, '');                     // Remove inline code
-    cleaned = cleaned.replace(/!\[.*?\]\(.*?\)/g, '');             // Remove images
     cleaned = cleaned.replace(/\*{1,3}([^*]+)\*{1,3}/g, '$1');   // Bold/italic → text
     cleaned = cleaned.replace(/_{1,3}([^_]+)_{1,3}/g, '$1');     // Underline emphasis
     cleaned = cleaned.replace(/^[-*+]\s+/, '');                    // List markers
@@ -148,12 +212,15 @@ function extractProse(content) {
     if (cleaned.length < 15) continue;
 
     // Prose heuristic: check alphabetic ratio and word count
-    const alphaCount = (cleaned.match(/[a-zA-Z]/g) || []).length;
+    // Any Unicode letter counts for a non-English document (spec 104 FR-018); the
+    // English path keeps [a-zA-Z]. A script without word spacing has no five
+    // space-separated words in a line, so its lines qualify on letters alone.
+    const alphaCount = unicode ? (cleaned.match(/\p{L}/gu) || []).length : (cleaned.match(/[a-zA-Z]/g) || []).length;
     const alphaRatio = alphaCount / cleaned.length;
     const wordCount = cleaned.split(/\s+/).length;
 
     // A prose line needs ≥55% letters and ≥5 words
-    if (alphaRatio >= 0.55 && wordCount >= 5) {
+    if (alphaRatio >= 0.55 && (wordCount >= 5 || (unspaced && cleaned.length >= 15))) {
       proseLines.push(cleaned);
     }
   }
@@ -171,7 +238,7 @@ function extractProse(content) {
  *   - Common abbreviations (e.g., i.e., etc., vs.)
  *   - Technical dotted names (package.json, .env.local)
  */
-function splitSentences(text) {
+function splitSentences(text, unicode = false) {
   if (!text || text.trim().length === 0) return [];
 
   let protected_ = text;
@@ -203,7 +270,10 @@ function splitSentences(text) {
   protected_ = protected_.replace(/(\d)\.(\d)/g, '$1≈$2');
 
   // Split on sentence-ending punctuation followed by whitespace/newline/end
-  const raw = protected_.split(/[.!?]+(?:\s+|\n|$)/);
+  // A non-English document also ends a sentence at the full-width and Arabic marks (spec 104 FR-018).
+  const raw = unicode
+    ? protected_.split(/(?:[.!?]+(?:\s+|\n|$))|[。！？؟]+/u)
+    : protected_.split(/[.!?]+(?:\s+|\n|$)/);
 
   // Restore protected characters and filter empties/fragments
   return raw
@@ -256,8 +326,21 @@ export function countSyllables(word) {
 
 /**
  * Tokenize text into words. Strips punctuation, lowercases.
+ *
+ * `unicode: true` is the non-English path (spec 104 FR-018): it keeps every
+ * Unicode letter, digit and combining mark, composed first, so `não` is one
+ * token and a decomposed `na` + tilde + `o` is too. Without it the English
+ * tokenizer is unchanged, byte for byte.
  */
-function tokenizeWords(text) {
+export function tokenizeWords(text, { unicode = false } = {}) {
+  if (unicode) {
+    return text
+      .normalize('NFC')
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\p{M}\s'’-]/gu, ' ')
+      .split(/\s+/)
+      .filter(w => w.length > 0);
+  }
   return text
     .toLowerCase()
     .replace(/[^a-z0-9\s'-]/g, ' ')
@@ -278,7 +361,7 @@ function tokenizeWords(text) {
 function measurePassiveVoice(sentences) {
   if (sentences.length === 0) return { ratio: 0, count: 0, total: 0 };
 
-  const passivePattern = /\b(is|was|were|been|being|are|be|am)\s+([\w]+\s+)?([\w]*(?:ed|en|wn|lt|nt|pt|ft|zed))\b/i;
+  const passivePattern = /\b(is|was|were|been|being|are|be|am)\s+([\w]+\s+)?(?:(?!often|even|open|between|screen|token|seven|eleven\b)[\w]*(?:ed|en|wn|zed)|built|dealt|felt|knelt|spilt|spoilt|smelt|spelt|dwelt|learnt|burnt|meant|sent|spent|lent|bent|kept|slept|swept|wept|crept|leapt|left|lost)\b/i;
 
   let passiveCount = 0;
   for (const sentence of sentences) {
@@ -494,8 +577,10 @@ function parseQualityOverride(content, rule) {
   return v === 'off' ? { off: true } : { threshold: parseFloat(v) };
 }
 
-function analyzeDocument(doc) {
+function analyzeDocument(doc, language = null) {
   const content = readFileSync(doc.path, 'utf-8');
+  // `content` rides along for the plain-writing checks, which read the document by line; it is never part of a result.
+  if (language) return { ...analyzeOtherLanguage(doc, content, language), content };
   const proseText = extractProse(content);
 
   const sentences = splitSentences(proseText);
@@ -519,6 +604,7 @@ function analyzeDocument(doc) {
   return {
     skipped: false,
     name: doc.name,
+    content,
     sentences: sentences.length,
     words: words.length,
     metrics: {
@@ -543,6 +629,60 @@ function analyzeDocument(doc) {
 }
 
 /**
+ * What Doc-Quality can measure for a document whose language is not English
+ * (spec 104 FR-017, FR-018). Prose is extracted and counted with Unicode letters.
+ * Sentence length needs nothing but a word count, so it is measured when the
+ * script separates words with spaces. The closed-class metrics (ambiguous
+ * pronouns DQ002, compound sentences DQ003, negation DQ007, conditional DQ008)
+ * are measured for Portuguese and Spanish, whose word lists a native speaker
+ * reviewed on 2026-11-17 (T033); for every other language they are skipped.
+ * Passive voice, Flesch Reading Ease and Flesch-Kincaid need English morphology
+ * and syllables and are skipped for every language but English.
+ */
+function analyzeOtherLanguage(doc, content, language) {
+  const spaced = separatesWords(language);
+  const proseText = extractProse(content, true, !spaced);
+  const base = { name: doc.name, language };
+  if (!spaced) {
+    // Words are not separated by spaces, so there is nothing to count: judge only that there is prose.
+    const letters = (proseText.match(/\p{L}/gu) || []).length;
+    if (letters < MIN_PROSE_WORDS) return { skipped: true, reason: 'insufficient prose (reference document)', ...base };
+    return { skipped: false, ...base, sentences: 0, words: 0, metrics: {}, measured: [] };
+  }
+  const sentences = splitSentences(proseText, true);
+  const words = tokenizeWords(proseText, { unicode: true });
+  if (words.length < MIN_PROSE_WORDS || sentences.length < 3) return { skipped: true, reason: 'insufficient prose (reference document)', ...base };
+  const result = { skipped: false, ...base, sentences: sentences.length, words: words.length, metrics: { avgSentenceLength: measureSentenceLength(words, sentences) }, measured: ['DQ006'] };
+  const matchers = proseMatchers(language.language);
+  if (!matchers) return result;
+  const pronouns = matchers.pronounCount(proseText);
+  const share = predicate => {
+    const count = sentences.filter(predicate).length;
+    return { ratio: count / sentences.length, count, total: sentences.length };
+  };
+  const ambiguous = { ratio: pronouns / words.length, count: pronouns, total: words.length };
+  const atomicity = share(matchers.compound);
+  const negation = share(matchers.negation);
+  const conditional = share(matchers.conditional);
+  return {
+    ...result,
+    metrics: { ...result.metrics, ambiguousPronounRatio: ambiguous.ratio, atomicityScore: atomicity.ratio, negationLoad: negation.ratio, conditionalLoad: conditional.ratio },
+    details: { ambiguous, atomicity, negation, conditional },
+    overrides: { negationLoad: parseQualityOverride(content, 'negation-load') },
+    measured: ['DQ002', 'DQ003', 'DQ006', 'DQ007', 'DQ008'],
+  };
+}
+
+/** The two plain-writing checks (spec 105) by finding code, for the skip report. */
+const PLAIN_WRITING_NAMES = Object.freeze({ DQ009: 'sentence word limit', DQ010: 'numbered step verbs' });
+
+/** The eight metrics by finding code, for the skip report. */
+const METRIC_NAMES = Object.freeze({
+  DQ001: 'passive voice', DQ002: 'ambiguous pronouns', DQ003: 'compound sentences', DQ004: 'Flesch reading ease',
+  DQ005: 'Flesch-Kincaid grade', DQ006: 'sentence length', DQ007: 'negation load', DQ008: 'conditional load',
+});
+
+/**
  * Main validator entry point.
  *
  * Scans all canonical docs, runs 8 metrics on each, and reports
@@ -553,6 +693,32 @@ function analyzeDocument(doc) {
  * derives the errors/warnings arrays from the same findings, so counts, exit
  * codes, and existing tests are unaffected; guard just renders richer output.
  */
+/**
+ * Whether Doc-Quality's kind of check belongs to the project: it applies when the
+ * project has prose documents to score, a canonical document or a README.md. A
+ * project with neither has no writing to measure.
+ * @implements docguard.strict-by-default#FR-006
+ */
+export function applies(projectDir) {
+  const docs = getCanonicalDocs(projectDir);
+  return docs.length > 0
+    ? { applies: true, evidence: `${docs.length} document(s) to score, for example ${docs[0].name}` }
+    : { applies: false, evidence: 'no canonical document and no README.md whose prose could be scored' };
+}
+
+function qualityContract(projectDir, performed, found, languageSkips = []) {
+  return contractFields({
+    performed, found, ran: `scored ${performed} readability and clarity measure(s) of the project's prose documents`,
+    decide: () => applies(projectDir),
+    empty: (decision) => decision.applies && languageSkips.length > 0
+      // Nothing was scored because of the language of every document that had prose: a limit of DocGuard, not a gap in the project.
+      ? { emptyCause: LANGUAGE_NOT_SUPPORTED, note: `Doc-Quality read prose in ${[...new Set(languageSkips.map(s => s.document))].join(', ')} and scored nothing: its rules read English, and the language of ${languageSkips.length === 1 ? 'this document is' : 'these documents are'} "${languageSkips[0].language}".`, howToConfigure: 'Nothing in the documents is wrong. Sentence length runs for a language whose words are separated by spaces, and negation, conditional, compound sentences and pronouns also run for Portuguese and Spanish, whose word lists a native speaker reviewed (spec 104, T033); every other metric stays skipped for a language other than English.' }
+      : decision.applies
+      ? { emptyCause: 'needs-content', note: `Doc-Quality found ${decision.evidence}, but none has ${MIN_PROSE_WORDS} words and 3 sentences of prose (tables, code and lists do not count), so it scored nothing.`, howToConfigure: `Write at least ${MIN_PROSE_WORDS} words in 3 or more sentences of plain paragraphs, for example an overview in README.md; Doc-Quality then scores the passive voice, pronouns, readability and sentence length of each document with enough prose.` }
+      : { note: 'Doc-Quality found no canonical document and no README.md, so it had no prose to score.', howToConfigure: 'Nothing to configure unless the project has documents: then Doc-Quality scores the prose of README.md and of the canonical documents.' },
+  });
+}
+
 export function validateDocQuality(projectDir, config) {
   const findings = [];
   let passed = 0;
@@ -560,18 +726,23 @@ export function validateDocQuality(projectDir, config) {
 
   const docs = getCanonicalDocs(projectDir);
   if (docs.length === 0) {
-    // Literal legacy shape (no findings key) — tests deepEqual this object.
-    return { errors: [], warnings: [], passed: 0, total: 0 };
+    // Literal legacy shape (no findings key) plus the contract fields.
+    return { errors: [], warnings: [], passed: 0, total: 0, ...qualityContract(projectDir, 0, false) };
   }
+
+  // spec 104: a metric a document's language cannot support is listed here, never counted.
+  const skippedMetrics = [];
 
   for (const doc of docs) {
     if (!existsSync(doc.path)) continue;
 
-    const analysis = analyzeDocument(doc);
+    const loc = relative(projectDir, doc.path);
+    // A document's language comes from `docs.language` and its own name, never its text; English takes the legacy path.
+    const language = nonEnglishDocument(config, loc);
+    const analysis = analyzeDocument(doc, language);
     if (analysis.skipped) continue;
 
     const m = analysis.metrics;
-    const loc = relative(projectDir, doc.path);
     const warn = (code, message, suggestion) => {
       findings.push(mkFinding({
         code,
@@ -582,6 +753,52 @@ export function validateDocQuality(projectDir, config) {
         suggestion,
       }));
     };
+
+    if (language) {
+      // Skipped metrics yield no number, no finding and no count (FR-017); sentence length runs where words are spaced,
+      // and the closed-class metrics run for the languages whose word lists were reviewed (T033).
+      for (const code of Object.keys(METRIC_NAMES)) {
+        if (analysis.measured.includes(code)) continue;
+        skippedMetrics.push({ document: loc, code, metric: METRIC_NAMES[code], reason: LANGUAGE_NOT_SUPPORTED, language: language.language });
+      }
+      if (analysis.measured.includes('DQ002')) {
+        total++;
+        if (m.ambiguousPronounRatio <= THRESHOLDS.ambiguousPronounRatio.warn) passed++;
+        else warn('DQ002', ambiguousPronounMessage(doc.name, m.ambiguousPronounRatio, PRONOUN_EXAMPLES[language.language]), { kind: 'fix', text: 'Replace vague pronouns with the specific noun they refer to' });
+      }
+      if (analysis.measured.includes('DQ003')) {
+        total++;
+        if (m.atomicityScore <= THRESHOLDS.atomicityScore.warn) passed++;
+        else warn('DQ003', atomicityMessage(doc.name, m.atomicityScore), { kind: 'fix', text: 'Split compound sentences into one statement per sentence' });
+      }
+      if (analysis.measured.includes('DQ006')) {
+        total++;
+        if (m.avgSentenceLength <= THRESHOLDS.avgSentenceLength.warn) passed++;
+        else warn('DQ006', sentenceLengthMessage(doc.name, m.avgSentenceLength), { kind: 'fix', text: 'Break long sentences up — target 30 words or fewer' });
+      }
+      if (analysis.measured.includes('DQ007')) {
+        total++;
+        const negOv = analysis.overrides?.negationLoad;
+        const negThreshold = negOv?.threshold ?? config.docQuality?.negationLoadThreshold ?? THRESHOLDS.negationLoad.warn;
+        if (negOv?.off || m.negationLoad <= negThreshold) passed++;
+        else warn('DQ007', negationMessage(doc.name, m.negationLoad), NEGATION_SUGGESTION);
+      }
+      if (analysis.measured.includes('DQ008')) {
+        total++;
+        if (m.conditionalLoad <= THRESHOLDS.conditionalLoad.warn) passed++;
+        else warn('DQ008', conditionalMessage(doc.name, m.conditionalLoad), { kind: 'fix', text: 'Split conditional sentences into separate, unconditional requirements' });
+      }
+      // Plain writing (spec 105 FR-024): the sentence limit runs where words are spaced; step verbs are English only.
+      if (separatesWords(language)) {
+        total++;
+        const over = sentenceLimitFinding(doc, loc, analysis.content, config, true);
+        if (over) findings.push(over); else passed++;
+      } else {
+        skippedMetrics.push({ document: loc, code: 'DQ009', metric: PLAIN_WRITING_NAMES.DQ009, reason: LANGUAGE_NOT_SUPPORTED, language: language.language });
+      }
+      skippedMetrics.push({ document: loc, code: 'DQ010', metric: PLAIN_WRITING_NAMES.DQ010, reason: LANGUAGE_NOT_SUPPORTED, language: language.language });
+      continue;
+    }
 
     // ── Check 1: Passive Voice ──
     total++;
@@ -608,9 +825,7 @@ export function validateDocQuality(projectDir, config) {
     if (m.ambiguousPronounRatio <= THRESHOLDS.ambiguousPronounRatio.warn) {
       passed++;
     } else {
-      warn('DQ002',
-        `${doc.name}: High ambiguous pronoun ratio (${(m.ambiguousPronounRatio * 100).toFixed(1)}%). ` +
-        `Replace "it/this/that/they" with specific nouns for clarity`,
+      warn('DQ002', ambiguousPronounMessage(doc.name, m.ambiguousPronounRatio, PRONOUN_EXAMPLES.en),
         { kind: 'fix', text: 'Replace vague pronouns with the specific noun they refer to' });
     }
 
@@ -619,9 +834,7 @@ export function validateDocQuality(projectDir, config) {
     if (m.atomicityScore <= THRESHOLDS.atomicityScore.warn) {
       passed++;
     } else {
-      warn('DQ003',
-        `${doc.name}: Low atomicity (${(m.atomicityScore * 100).toFixed(0)}% compound sentences). ` +
-        `Split compound sentences for easier verification (IEEE 830 §4.1)`,
+      warn('DQ003', atomicityMessage(doc.name, m.atomicityScore),
         { kind: 'fix', text: 'Split compound sentences into one statement per sentence' });
     }
 
@@ -652,9 +865,7 @@ export function validateDocQuality(projectDir, config) {
     if (m.avgSentenceLength <= THRESHOLDS.avgSentenceLength.warn) {
       passed++;
     } else {
-      warn('DQ006',
-        `${doc.name}: Average sentence too long (${m.avgSentenceLength} words). ` +
-        `Target ≤30 words per sentence for readability`,
+      warn('DQ006', sentenceLengthMessage(doc.name, m.avgSentenceLength),
         { kind: 'fix', text: 'Break long sentences up — target 30 words or fewer' });
     }
 
@@ -669,15 +880,7 @@ export function validateDocQuality(projectDir, config) {
     if (negOv?.off || m.negationLoad <= negThreshold) {
       passed++;
     } else {
-      warn('DQ007',
-        `${doc.name}: High negation load (${(m.negationLoad * 100).toFixed(0)}% of sentences use negation). ` +
-        `Rephrase in positive terms: "must not fail" → "must succeed" (IEEE 830 §4.3). ` +
-        `If the negation is intentional, add: <!-- docguard:quality negation-load off — your reason -->`,
-        {
-          kind: 'suppress',
-          text: 'Rephrase in positive terms, or opt this doc out if the negation is intentional',
-          pragma: '<!-- docguard:quality negation-load off — your reason -->',
-        });
+      warn('DQ007', negationMessage(doc.name, m.negationLoad), NEGATION_SUGGESTION);
     }
 
     // ── Check 8: Conditional Load ──
@@ -685,18 +888,148 @@ export function validateDocQuality(projectDir, config) {
     if (m.conditionalLoad <= THRESHOLDS.conditionalLoad.warn) {
       passed++;
     } else {
-      warn('DQ008',
-        `${doc.name}: High conditional load (${(m.conditionalLoad * 100).toFixed(0)}% of sentences are conditional). ` +
-        `Simplify by splitting conditionals into separate requirements`,
+      warn('DQ008', conditionalMessage(doc.name, m.conditionalLoad),
         { kind: 'fix', text: 'Split conditional sentences into separate, unconditional requirements' });
+    }
+
+    // ── Check 9: Sentence word limit (spec 105 FR-020) ──
+    total++;
+    const longSentences = sentenceLimitFinding(doc, loc, analysis.content, config, false);
+    if (longSentences) findings.push(longSentences); else passed++;
+
+    // ── Check 10: Numbered steps start with a verb (spec 105 FR-023) ──
+    const steps = numberedSteps(analysis.content);
+    if (steps.length > 0) {
+      total++;
+      const stepFinding = stepVerbFinding(doc, loc, analysis.content, steps);
+      if (stepFinding) findings.push(stepFinding); else passed++;
     }
   }
 
-  if (total === 0) {
+  if (total === 0 && skippedMetrics.length === 0) {
     // Every doc was skipped (insufficient prose) — same literal legacy shape,
     // because tests deepEqual this exact object for the all-skipped case too.
-    return { errors: [], warnings: [], passed: 0, total: 0 };
+    return { errors: [], warnings: [], passed: 0, total: 0, ...qualityContract(projectDir, 0, false) };
   }
 
-  return resultFromFindings(findings, { passed, total });
+  // The skip report is present only when a metric was skipped, so an English project's result has no new key.
+  return {
+    ...resultFromFindings(findings, { passed, total }),
+    ...(skippedMetrics.length ? { skippedMetrics } : {}),
+    ...qualityContract(projectDir, total, findings.length > 0, skippedMetrics),
+  };
+}
+
+/** The vague pronouns a message quotes as examples, per language (English is the legacy text). */
+const PRONOUN_EXAMPLES = Object.freeze({ en: 'it/this/that/they', pt: 'isso/isto/este/ele', es: 'esto/eso/este/ella' });
+
+function ambiguousPronounMessage(name, ratio, examples) {
+  return `${name}: High ambiguous pronoun ratio (${(ratio * 100).toFixed(1)}%). ` +
+    `Replace "${examples}" with specific nouns for clarity`;
+}
+
+function atomicityMessage(name, ratio) {
+  return `${name}: Low atomicity (${(ratio * 100).toFixed(0)}% compound sentences). ` +
+    `Split compound sentences for easier verification (IEEE 830 §4.1)`;
+}
+
+function negationMessage(name, ratio) {
+  return `${name}: High negation load (${(ratio * 100).toFixed(0)}% of sentences use negation). ` +
+    `Rephrase in positive terms: "must not fail" → "must succeed" (IEEE 830 §4.3). ` +
+    `If the negation is intentional, add: <!-- docguard:quality negation-load off — your reason -->`;
+}
+
+const NEGATION_SUGGESTION = Object.freeze({
+  kind: 'suppress',
+  text: 'Rephrase in positive terms, or opt this doc out if the negation is intentional',
+  pragma: '<!-- docguard:quality negation-load off — your reason -->',
+});
+
+function conditionalMessage(name, ratio) {
+  return `${name}: High conditional load (${(ratio * 100).toFixed(0)}% of sentences are conditional). ` +
+    `Simplify by splitting conditionals into separate requirements`;
+}
+
+function sentenceLengthMessage(name, length) {
+  return `${name}: Average sentence too long (${length} words). ` +
+    `Target ≤30 words per sentence for readability`;
+}
+
+// ──── Plain writing (spec 105) ────
+
+/** Default word limits (ASD STE100): descriptive text, and a sentence inside a numbered step. */
+const SENTENCE_LIMIT = 25;
+const STEP_SENTENCE_LIMIT = 20;
+const MAX_REPORTED = 5;
+
+/** The closed list of words a step must not start with (spec 105 Decision 7); "-ing" words are tested apart. */
+const NON_VERB_START = new Set([
+  'the', 'a', 'an',
+  'i', 'you', 'we', 'they', 'he', 'she', 'it', 'this', 'that', 'these', 'those', 'there', 'here',
+  'should', 'must', 'can', 'could', 'will', 'would', 'may', 'might', 'shall', 'is', 'are', 'was', 'were', 'do', 'does',
+]);
+const SHORT_ING_WORDS = new Set(['bring', 'string', 'spring', 'swing', 'thing']);
+
+function startsWithNonVerb(word) {
+  const w = word.toLowerCase();
+  return NON_VERB_START.has(w) || (w.length >= 6 && w.endsWith('ing') && !SHORT_ING_WORDS.has(w));
+}
+
+/** The first five `line N (W words)` pairs and a tail for the rest. */
+function describeLines(items, describe) {
+  const shown = items.slice(0, MAX_REPORTED).map(describe).join(', ');
+  return items.length > MAX_REPORTED ? `${shown}, and ${items.length - MAX_REPORTED} more` : shown;
+}
+
+/**
+ * DQ009 for one document: null when no sentence is over its limit (or the check is off), else the finding.
+ * `unicode` is the non-English path, whose sentence ends include the full-width and Arabic marks.
+ */
+function sentenceLimitFinding(doc, loc, content, config, unicode) {
+  const marker = parseQualityOverride(content, 'sentence-limit');
+  if (marker?.off) return null;
+  const positive = v => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null);
+  const limit = positive(marker?.threshold) ?? positive(config?.docQuality?.sentenceLimit) ?? SENTENCE_LIMIT;
+  const stepLimit = positive(config?.docQuality?.stepSentenceLimit) ?? STEP_SENTENCE_LIMIT;
+  const lines = content.split(/\r?\n/);
+  const over = proseSentences(content, { unicode })
+    .filter(s => s.words > (s.step ? stepLimit : limit))
+    .filter(s => !suppressesCode(lines[s.line - 1], 'DQ009'));
+  if (over.length === 0) return null;
+  return mkFinding({
+    code: 'DQ009',
+    validator: 'docQuality',
+    severity: 'warn',
+    message: `${doc.name}: ${over.length} ${over.length === 1 ? 'sentence is' : 'sentences are'} over the word limit (${limit} words; ${stepLimit} in a numbered step): ` +
+      describeLines(over, s => `line ${s.line} (${s.words} words)`),
+    location: `${loc}:${over[0].line}`,
+    suggestion: {
+      kind: 'suppress',
+      text: 'Split each long sentence into two, one statement each, or turn the limit off for this document',
+      pragma: '<!-- docguard:quality sentence-limit off — your reason -->',
+    },
+  });
+}
+
+/** DQ010 for one English document that has numbered steps: null when each starts with a verb (or is waived). */
+function stepVerbFinding(doc, loc, content, steps) {
+  if (parseQualityOverride(content, 'step-verbs')?.off) return null;
+  const lines = content.split(/\r?\n/);
+  const isNegatedImperative = lineText => /^\s*(?:\d+[.)]\s+)?(?:do\s+not|don['’]t)\s+[a-z]/i.test(lineText || '');
+  const bad = steps.filter(s => s.firstWord && startsWithNonVerb(s.firstWord) && !isNegatedImperative(lines[s.line - 1]) && !suppressesCode(lines[s.line - 1], 'DQ010'));
+  if (bad.length === 0) return null;
+  return mkFinding({
+    code: 'DQ010',
+    validator: 'docQuality',
+    // Informational by its registered default (CODES.DQ010.defaultLevel).
+    severity: 'warn',
+    message: `${doc.name}: ${bad.length} numbered ${bad.length === 1 ? 'step does' : 'steps do'} not start with a verb: ` +
+      describeLines(bad, s => `line ${s.line}`),
+    location: `${loc}:${bad[0].line}`,
+    suggestion: {
+      kind: 'suppress',
+      text: 'Start each step with the action to do ("Run", "Open", "Set"), or turn the check off for this document',
+      pragma: '<!-- docguard:quality step-verbs off — your reason -->',
+    },
+  });
 }

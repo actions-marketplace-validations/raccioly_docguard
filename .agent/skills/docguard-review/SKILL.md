@@ -3,20 +3,20 @@ name: docguard-review
 description: Cross-document consistency analysis and quality assessment. Performs read-only
   analysis across all canonical docs, identifies drift, coverage gaps, and quality issues.
   Produces a structured report with severity-ranked findings. Modeled after speckit-analyze.
-compatibility: Requires DocGuard CLI installed (npm i -g docguard-cli, or npx --yes docguard-cli@0.45.1)
+compatibility: Requires DocGuard CLI installed (npm i -g docguard-cli, or npx --yes docguard-cli@0.55.0)
 metadata:
   author: docguard
-  version: 0.45.1
+  version: 0.55.0
   source: extensions/spec-kit-docguard/skills/docguard-review
 ---
-<!-- docguard:version: 0.45.1 -->
+<!-- docguard:version: 0.55.0 -->
 
 # DocGuard Review Skill
 
 ## Running DocGuard
 
 Run `docguard` from PATH when it is installed. Otherwise run
-`npx --yes docguard-cli@0.45.1`, the release these instructions ship with, in its
+`npx --yes docguard-cli@0.55.0`, the release these instructions ship with, in its
 place. Every `docguard …` command below means one of the two.
 
 ## User Input
@@ -41,7 +41,7 @@ Perform a comprehensive, **read-only** analysis of the project's documentation h
 
 1. **List all canonical docs**: Read every file in `docs-canonical/`
 2. **List support files**: Check for `CHANGELOG.md`, `DRIFT-LOG.md`, `AGENTS.md`, `README.md`, `ROADMAP.md`
-3. **Check for spec-kit artifacts**: If `.specify/` exists, include `specs/*/spec.md`, `specs/*/plan.md`, `specs/*/tasks.md`
+3. **Check for spec-kit artifacts**: If `.specify/` exists, include `specs/*/spec.md`, `specs/*/plan.md`, `specs/*/tasks.md` (when `.docguard.json` sets `specKit.specRoots`, read those folders instead)
 4. **Build a document map**:
 
 | Document | Exists | Last Modified | Size | Metadata Version |
@@ -84,7 +84,7 @@ never adjudicated at the top of a CRITICAL list.
 | `parserTier` | Which analyzer produced it? | `js-ast`, `py-ast`, `regex-fallback`, `fallback-language`, `mixed`, `not-applicable` |
 
 - **`act`** — DocGuard asserts a defect and names the correction. A recommendation may say "change this".
-- **`escalate`** — DocGuard observed a signal; the judgement is the reader's. A recommendation must say "decide this, from this source" — never "change this". FRS002 is the canonical case: the commit count is exact (`confidence: high`) and it establishes only that a review is DUE, never that the document is stale.
+- **`escalate`** — DocGuard observed a signal; the judgment is the reader's. A recommendation must say "decide this, from this source" — never "change this". FRS002 is the canonical case: the commit count is exact (`confidence: high`) and it establishes only that a review is DUE, never that the document is stale.
 - `not-measured` means the reviewed corpus has never scored this code, so its confidence label is a maintainer's prior. Most codes are unmeasured. Say it once in the report; it is a fact about DocGuard's benchmark coverage, not about these findings being wrong.
 - `regex-fallback` / `fallback-language` means no syntax tree was available for that file. **Absence** of a finding there is weak evidence — never write "no gaps found" over a degraded tier. `diagnose --format json` repeats the same channels per issue, plus a `dispositionCounts` summary.
 

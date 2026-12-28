@@ -7,17 +7,17 @@ nav_order: 3
 # Languages and Frameworks
 
 DocGuard reads source code statically. It never imports, builds or runs your
-project. This page lists what it reads, how it reads it, and where its reading
-stops. Every row points at the scanner that does the work, under `cli/scanners/`
-unless stated otherwise.
+project. This page lists what DocGuard reads, how it reads it, and where its
+reading stops. Every row points at the scanner that does the work, under
+`cli/scanners/` unless stated otherwise.
 
 Two things decide how much DocGuard sees in a file:
 
-- the **parser tier**: whether a syntax tree was available, or the file was
-  matched by pattern;
+- the **parser tier**: whether a syntax tree was available, or DocGuard matched
+  the file by pattern;
 - the **framework**: route and model extraction runs only for the frameworks
-  listed below. A framework that is not listed is not read, even in a language
-  DocGuard otherwise supports.
+  listed below. DocGuard does not read a framework that is not listed, even in
+  a language that DocGuard otherwise supports.
 
 ## Parser tiers
 
@@ -36,12 +36,12 @@ Every finding carries a `parserTier` field (`cli/findings.mjs`,
 
 What a degraded tier changes:
 
-- **Findings are kept.** What a pattern found is real.
-- **Coverage is lowered.** The owning validator reports
-  `applicability: partial`, and the reason names the languages and file counts
-  (`tierApplicability` in `cli/shared-source.mjs`). The absence of a finding in
-  those files is weak evidence: a form the patterns do not match is not seen.
-- **`generate` says which facts were read by pattern.** `generate --plan`
+- **Findings stay.** What a pattern found is real.
+- **Coverage is lower.** The owning validator reports `applicability: partial`,
+  and the reason names the languages and file counts (`tierApplicability` in
+  `cli/shared-source.mjs`). No finding in those files is weak evidence, because
+  DocGuard does not see a form that the patterns do not match.
+- **`generate` says which facts it read by pattern.** `generate --plan`
   reports a tier for its endpoints and entities, with two separate flags:
   - `degraded`: a file whose language has a parser was read by
     `regex-fallback`. The surface confidence is `low`, the endpoint, entity
@@ -112,21 +112,45 @@ syntax tree. A dash means nothing is extracted.
 | Rust | `.rs` | `fallback-language` | Axum, Actix Web, Rocket, Warp, Tide | Diesel `table!` | Yes | - |
 | PHP | `.php` | `fallback-language` | Laravel, Symfony | - | Yes | - |
 | C# | `.cs` | `fallback-language` | ASP.NET Core controllers and minimal APIs | - | Yes | - |
+| Apex (Salesforce) | `.cls .trigger .apex` | `fallback-language` | - | - | - | - |
 
-Every other language in `LANGUAGE_NAMES` (`cli/shared-source.mjs`) is
-recognised by extension so that a coverage gap can name it, and nothing is
-extracted from it:
+Apex is read for secrets, tests and requirement tags (`@req`, `@implements`), and for task evidence in
+Spec Kit (`SPK008`), with the Java comment and string rules. Visualforce (`.page .component`) is scanned
+for secrets only. Both are defined once in `cli/shared-languages.mjs`.
+
+DocGuard recognizes every other language in `LANGUAGE_NAMES`
+(`cli/shared-source.mjs`) by extension, so that a coverage gap can name it.
+DocGuard reads no declarations from these languages:
 
 Swift (`.swift`), Scala (`.scala`), Elixir (`.ex .exs`), Dart (`.dart`),
-C (`.c .h`), C++ (`.cc .cpp .cxx .hpp`), Objective-C (`.m .mm`), Lua (`.lua`),
+C (`.c .h`), C++ (`.cc .cpp .cxx .hpp .hh .hxx`), Objective-C (`.m`),
+Objective-C++ (`.mm`), Lua (`.lua`),
 Clojure (`.clj`), Haskell (`.hs`), Erlang (`.erl`), OCaml (`.ml`), F# (`.fs`),
 Visual Basic (`.vb`), Groovy (`.groovy`), Perl (`.pl`), Crystal (`.cr`),
 Nim (`.nim`), Zig (`.zig`), Julia (`.jl`).
 
-When the env scan's source roots contain files in one of these languages, the
-Environment validator reports `partial` and names them, instead of a silent
-pass. The symbol map and the module graph also name the languages the import
-graph does not read, with file counts.
+Requirement tags (`@req`, `@implements`) in C, C++, Objective-C and
+Objective-C++ are read, with the C and C++ lexers, and the env scan reads
+C-family and Swift env reads (see below). A tag in a code language the anchor
+scanner cannot read is reported as `ANC012`. Guard lists every language here
+under `unanalyzed` with the capability `declarations`, because documented
+symbols and values in them are not verified (spec 117).
+
+C and C++ are the exception when the opt-in tree-sitter tier is configured
+with their grammars (`anchors.treeSitter.artifacts`, spec 118). Then DocGuard
+reads their names and reports REF003 for a call, a `Type::name` or a `k`
+constant in a canonical document that no C or C++ file declares or uses, and
+the `native-initializer` evidence adapter checks a documented value against a
+constant's initializer. Guard then drops C and C++ from `declarations`. Without
+the tier, the `unanalyzed` entry says which setting turns the reader on. The
+tier parses without a preprocessor: list SDK macros such as `AAX_CALLBACK` in
+`anchors.treeSitter.ignoreMacros` so the files that use them parse (spec 124).
+
+When the source roots of the env scan contain files in one of these languages
+that has no env pattern below, the Environment validator reports `partial` and
+names them. It does not pass
+silently. The symbol map and the module graph also name the languages that the
+import graph does not read, with file counts.
 
 ### What "partial" means per language
 
@@ -134,25 +158,25 @@ graph does not read, with file counts.
 |---|---|
 | JavaScript, TypeScript | `@babel/parser` is missing or a file fails to parse (`regex-fallback`). The Express, Next.js and Fastify route scanners attach no tier to their routes, so API-surface findings drawn from them carry `not-applicable`; NestJS, Cloudflare Workers, Cloudflare Pages, Hono, itty-router and Koa routes carry their file's tier. An Express, Fastify, NestJS, Worker, Pages, Hono, itty-router or Koa path that is not literal text or a constant the reader can resolve (Express, Fastify, Hono, itty-router and Koa resolve `const` strings from the same file or imported from another project file, through `import` or `require()`; NestJS and Workers resolve same-file constants only), such as a value computed at run time, a `startsWith` or regular-expression dispatch, a Pages file name such as `user-[id].ts`, an `export *`, a `_routes.json` that does not parse) is omitted, with every route below an unresolved prefix, and the API-surface check reports `partial` with the count and the first location |
 | Python | No interpreter is found, or a file fails to parse (`regex-fallback`). A route path, router prefix or include that cannot be resolved is never guessed: the API-surface check reports `partial` with the count, the framework (FastAPI, Flask, Starlette or Django) and the first location. Those in test, fixture, example or ignored files do not count |
-| Go, Java, Kotlin, Ruby, Rust, PHP, C# | Always, when routes or env vars were read from them (`fallback-language`); `generate --plan` marks their endpoint and entity sections partial (`patternRead`). A route whose path or prefix is not literal text or a resolvable constant is omitted. A framework read by pattern that yields no route makes the API-surface check `partial`, naming the framework and the files read. The Laravel, Symfony and ASP.NET Core readers also count each route they omitted, and the API-surface reason gives the count and the first locations. For Actix Web, Axum, Rocket, Symfony and Laravel, a declaration the reader recognises but cannot turn into a route is listed in `scan.unresolved` with `route-unresolved-path` (a path that is not literal), `route-unresolved-prefix` (a scope, `nest` or `mount` prefix that is not literal; the routes below it are left out), `route-unresolved-method` (a method router or Actix route the reader cannot read) or `route-unresolved-declaration` (an Actix `web::resource` that registers no route, a Symfony `@Route`/`#[Route]` no controller reads, a Laravel route file no application loads), and the API-surface check reports `partial` with the count and the first location |
+| Go, Java, Kotlin, Ruby, Rust, PHP, C# | Always, when routes or env vars were read from them (`fallback-language`); `generate --plan` marks their endpoint and entity sections partial (`patternRead`). A route whose path or prefix is not literal text or a resolvable constant is omitted. A framework read by pattern that yields no route makes the API-surface check `partial`, naming the framework and the files read. The Laravel, Symfony and ASP.NET Core readers also count each route they omitted, and the API-surface reason gives the count and the first locations. For Actix Web, Axum, Rocket, Symfony and Laravel, a declaration the reader recognizes but cannot turn into a route is listed in `scan.unresolved` with `route-unresolved-path` (a path that is not literal), `route-unresolved-prefix` (a scope, `nest` or `mount` prefix that is not literal; the routes below it are left out), `route-unresolved-method` (a method router or Actix route the reader cannot read) or `route-unresolved-declaration` (an Actix `web::resource` that registers no route, a Symfony `@Route`/`#[Route]` no controller reads, a Laravel route file no application loads), and the API-surface check reports `partial` with the count and the first location |
 | Any other source language | When files in it sit under the env scan's roots |
 
 Route discovery for the pattern-read languages walks up to 32 directory levels
-and stops at 20,000 files per scan; reaching that cap also makes coverage
+and stops at 20,000 files per scan. If a scan reaches that cap, coverage is also
 `partial` (`cli/scanners/routes.mjs`).
 
 ## Project and framework detection
 
 DocGuard identifies each ecosystem from its manifest files, up to four
-directory levels deep, skipping dependency, build and test-fixture directories
-(`cli/scanners/project-type.mjs`). A repository can hold several.
+directory levels deep. It skips dependency, build and test-fixture directories
+(`cli/scanners/project-type.mjs`). A repository can hold several ecosystems.
 
 | Manifest | Language | Frameworks it classifies |
 |---|---|---|
 | `package.json`, `wrangler.toml`, `wrangler.json`, `wrangler.jsonc` | JavaScript (TypeScript when a `typescript` dependency or `tsconfig.json` is present) | Cloudflare Pages (a wrangler config with `pages_build_output_dir`, or no wrangler config and `onRequest` exports under `functions/`), Cloudflare Workers (any other wrangler config), Next.js, React, Vue, a generic frontend (Angular, Svelte, SvelteKit, Nuxt), Express, Fastify, NestJS, Hono, Koa |
 | `pyproject.toml`, `requirements.txt`, `setup.py`, `Pipfile` | Python | Django (also a `manage.py`), FastAPI, Flask, Starlette, Typer, Click |
 | `Cargo.toml` | Rust | Actix Web, Axum, Rocket, Warp, Tide, Clap |
-| `go.mod` | Go | Gin, Echo, Chi, Fiber, Gorilla Mux (module paths with a `/vN` suffix are recognised); `net/http` when none of these is required and a `.go` file (not `_test.go`, not under `vendor` or `testdata`) imports `net/http` and registers a handler, makes a `ServeMux` or starts a server |
+| `go.mod` | Go | Gin, Echo, Chi, Fiber, Gorilla Mux (module paths with a `/vN` suffix are recognized); `net/http` when none of these is required and a `.go` file (not `_test.go`, not under `vendor` or `testdata`) imports `net/http` and registers a handler, makes a `ServeMux` or starts a server |
 | `pom.xml`, `build.gradle` | Java | Spring Boot |
 | `build.gradle.kts` | Kotlin | Spring Boot |
 | `Gemfile` | Ruby | Rails, Sinatra |
@@ -160,8 +184,8 @@ directory levels deep, skipping dependency, build and test-fixture directories
 | `*.csproj` | C# | ASP.NET Core (the `Microsoft.NET.Sdk.Web` SDK, the `Microsoft.AspNetCore.App` framework reference, or a `Microsoft.AspNetCore.*` package) |
 
 A classified framework is not the same as a read one. The next section lists
-which frameworks have a scanner. For a JS/TS ecosystem the profile also names
-the ORM, UI and auth libraries it finds in dependencies: Prisma, Drizzle,
+which frameworks have a scanner. For a JS/TS ecosystem, the profile also names
+the ORM, UI and auth libraries that it finds in dependencies: Prisma, Drizzle,
 Mongoose, TypeORM, Sequelize, Knex, React, Vue, Svelte, NextAuth.js,
 Passport.js, Clerk and Lucia.
 
@@ -172,8 +196,8 @@ Passport.js, Clerk and Lucia.
 Routes feed the API-surface check in `docguard guard`, `docguard diff` and the
 API reference that `docguard generate` writes. When the project has an OpenAPI
 or Swagger file (`openapi.yaml`, `openapi.yml`, `openapi.json`, `swagger.*`, or
-`openapi.*` under `api/`, `docs/` or `spec/`), its endpoints are used instead of
-the code scan (`cli/scanners/doc-tools.mjs`).
+`openapi.*` under `api/`, `docs/` or `spec/`), DocGuard uses its endpoints
+instead of the code scan (`cli/scanners/doc-tools.mjs`).
 
 | Framework | Read when | What is extracted | Tier | Scanner |
 |---|---|---|---|---|
@@ -186,7 +210,7 @@ the code scan (`cli/scanners/doc-tools.mjs`).
 | Hono | A `hono` dependency (or Hono on Workers or Pages) | Method shorthand, `on()` and path-less chained methods on `new Hono()` values and on any receiver named like a router; `basePath()`; `app.route('/prefix', subApp)` mounts across files, including `tsconfig` path aliases; auth from the route's middleware or an earlier covering `use()`. `@hono/zod-openapi`: `openapi(createRoute({ method, path }), handler)` with the definition inline, in a variable or imported from another file, or a plain `{ method, path }` object; `{id}` path parameters reported as `:id`; auth also from the definition's `middleware` (an OpenAPI `security` entry alone is not auth); `doc()`/`doc31()` on an `OpenAPIHono` app as a `GET` route | `js-ast`, else `regex-fallback`, per route | `router-routes.mjs` |
 | Cloudflare Pages | A wrangler config with `pages_build_output_dir`, or no wrangler config and a `functions/` directory exporting `onRequest` handlers | Files under `functions/` route by location: directories and file names as segments, `index` for its directory, `[id]` as `:id`, `[[path]]` as `:path*`; one route per `onRequest` (`ALL`), `onRequestGet`, `onRequestPost`, `onRequestPut`, `onRequestPatch`, `onRequestDelete`, `onRequestHead` and `onRequestOptions` export, including export lists and re-exports. `_middleware` files are not routes; one whose handler checks credentials marks the routes for its methods in its directory and below as auth, as does the route's own handler or middleware array. An export that hands the request to a router (`handle(app)` from `hono/cloudflare-pages`, `router.fetch`) is not a route; the project's Hono and itty-router routes are read as in a Workers project. A `_routes.json` (in the output directory, else at the project root, `public/` or `static/`) decides which requests invoke Functions: a Function no `include` rule matches, or an `exclude` rule matches, is not reported. Advanced mode: a `_worker.js` file or `_worker.js/` directory in the output directory, or a `_worker.js`/`_worker.ts` anywhere in the project, replaces `functions/` (which Pages then ignores) and is read as a Worker `fetch` entry with the Workers reader; `_routes.json` is not applied to it, since Cloudflare documents it only for Functions | `js-ast`, else `regex-fallback`, per route | `pages-routes.mjs`, `worker-routes.mjs`, `router-routes.mjs` |
 | itty-router | In a Cloudflare Workers, Cloudflare Pages or Hono project | Method shorthand on `Router()`, `AutoRouter()` and `IttyRouter()` values with their `base`; a call that delegates to another router's `fetch` is not a route; auth from the route's middleware, an earlier `all('*', auth)` or `AutoRouter({ before })` | `js-ast`, else `regex-fallback`, per route | `router-routes.mjs` |
-| Koa | A `koa` dependency with no Express, Fastify, NestJS or Hono dependency | Method shorthand (and `del()` as `DELETE`, named routes `router.get('name', '/path', h)`, `redirect('/from', to)` as `ALL /from`; a redirect whose source is a route name is recorded, not read) on `@koa/router` and `koa-router` routers, created with `new Router()`, `Router()` or `require('koa-router')()`, and on any receiver named like a router; the `prefix` option and `router.prefix()`; `router.use(path?, sub.routes())`, `app.use(sub.routes())` on a Koa application and koa-mount's `mount(path?, appOrRouter)` mounts across files, through `import`/`export` and `require`/`module.exports`; a module that exports `router.routes()` or `router.middleware()` exports that router, and `api.use(users)` of such an imported value (not an auth middleware) mounts it with no path. Auth from the route's middleware or handler, an earlier `use()` (a path covers everything under it), or auth middleware beside a mount; auth middleware is recognised by name, except a JWT middleware built to let unauthenticated requests through (koa-jwt `passthrough: true`, express-jwt `credentialsRequired: false`, inline, local or imported), which marks nothing; routes carry `source: koa` | `js-ast`, else `regex-fallback`, per route | `router-routes.mjs` |
+| Koa | A `koa` dependency with no Express, Fastify, NestJS or Hono dependency | Method shorthand (and `del()` as `DELETE`, named routes `router.get('name', '/path', h)`, `redirect('/from', to)` as `ALL /from`; a redirect whose source is a route name is recorded, not read) on `@koa/router` and `koa-router` routers, created with `new Router()`, `Router()` or `require('koa-router')()`, and on any receiver named like a router; the `prefix` option and `router.prefix()`; `router.use(path?, sub.routes())`, `app.use(sub.routes())` on a Koa application and koa-mount's `mount(path?, appOrRouter)` mounts across files, through `import`/`export` and `require`/`module.exports`; a module that exports `router.routes()` or `router.middleware()` exports that router, and `api.use(users)` of such an imported value (not an auth middleware) mounts it with no path. Auth from the route's middleware or handler, an earlier `use()` (a path covers everything under it; auth behind a path the reader cannot read is recorded in `scan.unresolved` and marks nothing), or auth middleware beside a mount; auth middleware is recognized by name, except a JWT middleware built to let unauthenticated requests through (koa-jwt `passthrough: true`, express-jwt `credentialsRequired: false`, inline, local or imported), which marks nothing; routes carry `source: koa` | `js-ast`, else `regex-fallback`, per route | `router-routes.mjs` |
 | FastAPI | A `fastapi` dependency | Route decorators on any `FastAPI()` or `APIRouter()` object; prefixes from `APIRouter(prefix=)`, `include_router(..., prefix=)` and `mount()`, across modules; auth from `Depends()`/`Security()` dependencies whose names signal auth | `py-ast`, else `regex-fallback` | `python-routes.mjs`, `py-outline.mjs` |
 | Flask | A `flask` dependency | Route decorators on `Flask()` and `Blueprint()` objects; `url_prefix` on the blueprint and on `register_blueprint`; auth decorators | `py-ast`, else `regex-fallback` | `python-routes.mjs` |
 | Django, Django REST framework | A `django` dependency or `manage.py` | The URL configuration from `ROOT_URLCONF`: `path()`, `re_path()`, `url()`, `include()`; DRF `DefaultRouter`/`SimpleRouter` registrations expanded to list, detail and `@action` routes; declared view methods; auth decorators, mixins and permission classes | `py-ast`, else `regex-fallback` | `python-routes.mjs` |
@@ -202,11 +226,11 @@ the code scan (`cli/scanners/doc-tools.mjs`).
 | Symfony | A `symfony/framework-bundle` dependency in `composer.json` | `#[Route]` attributes and `@Route` docblock annotations on controller methods, joined to the class-level route, with `methods` (`ANY` when absent) and localized path arrays; on an invokable controller (an `__invoke` method and no method route) the class-level route is the route of `__invoke`, as Symfony's loader reads it; a declaration that yields no route (a trait method's, one above a property) is recorded in `scan.unresolved` (`route-unresolved-declaration`); `config/routes.yaml` and `config/routes/*.yaml` routes (`path`, `methods`) and imports, whose `prefix` applies to the attribute routes of an imported directory or to an imported YAML file. `when@env` blocks and bundle resources are skipped; `config/routes.php` and XML are not read. Auth from `IsGranted` or `Security` on the method or class, or `denyAccessUnlessGranted` in the method | `fallback-language` | `php-routes.mjs` |
 | ASP.NET Core | A `.csproj` using `Microsoft.NET.Sdk.Web`, referencing the `Microsoft.AspNetCore.App` framework or a `Microsoft.AspNetCore.*` package | Controllers: class-level `[Route]` (inherited from a base controller) joined to `[HttpGet]`, `[HttpPost]`, `[HttpPut]`, `[HttpDelete]`, `[HttpPatch]`, `[HttpHead]`, `[HttpOptions]`, `[Route]` and `[AcceptVerbs]` templates; `/` and `~/` templates are absolute; `[controller]` (the class name, case kept), `[action]` (`Async` suffix removed, `[ActionName]` honoured) and `[area]`; `const string` templates. Minimal APIs: `MapGet`, `MapPost`, `MapPut`, `MapDelete`, `MapPatch`, `MapMethods`, `Map` and `MapHealthChecks` (`ANY`) under `MapGroup` prefixes, through variables and methods the group is passed to, in any file. Auth from `[Authorize]`/`[AllowAnonymous]`, `RequireAuthorization()`/`AllowAnonymous()` and `MapControllers().RequireAuthorization()`. Conventional routes (`MapControllerRoute`) are not read, nor a prefix a custom `IControllerModelConvention` adds at run time (often from configuration): those routes are reported without it | `fallback-language` | `dotnet-routes.mjs` |
 
-A Sinatra app inside a Rails project is not read: the project is classified
-Rails and only `config/routes.rb` is read.
+DocGuard does not read a Sinatra app inside a Rails project. It classifies the
+project as Rails and reads only `config/routes.rb`.
 
-Routes in test, fixture and example directories are dropped by default. When
-that leaves no route, the API-surface reason says how many were excluded and
+DocGuard drops routes in test, fixture and example directories by default. When
+that leaves no route, the API-surface reason says how many DocGuard excluded and
 names the `detection.includeNonProduct` setting.
 
 ### Case-sensitive route matching
@@ -227,9 +251,9 @@ ASP.NET Core reader). Every other route compares exactly, case included.
 | Hono, itty-router, Cloudflare Worker dispatch, Next.js | Never | Not marked. Hono's routers do not fold case; a custom `getPath` is code, not a setting |
 | Spring, Laravel, Symfony, Rails, Sinatra, Django, Flask, FastAPI, Starlette, the Go and Rust frameworks | Never (by default) | Not marked |
 
-A setting or option whose value is not a literal (`app.set('case sensitive
-routing', process.env.CS === '1')`, `new Router(options)`) leaves the routes it
-may govern compared exactly, so a gap is never hidden. `diff` names each such
+When a setting or option has a value that is not a literal (`app.set('case sensitive
+routing', process.env.CS === '1')`, `new Router(options)`), DocGuard compares the
+routes it may govern exactly, so a gap is never hidden. `diff` names each such
 setting under API Routes, with its file and line.
 
 ### Data models
@@ -257,7 +281,7 @@ Two consumers read models, and they do not read the same set:
 | Go structs | `.go` files | Any struct whose fields carry `json`, `gorm`, `db` or `bson` tags | `generate` and `diff` only | `schemas.mjs` |
 | Diesel | `.rs` files | `table!` blocks and their columns | `generate` and `diff` only | `schemas.mjs` |
 
-An OpenAPI file's schemas, when present, take priority over code for
+When an OpenAPI file is present, its schemas take priority over code for
 `generate`. Python, Drizzle, Mongoose, TypeORM and Sequelize model findings
 carry the tier of the files behind them; a schema read by pattern marks the
 plan's entity surface partial. Prisma, Knex and Rails model findings carry
@@ -271,11 +295,11 @@ objects, `@ViewEntity`, `@ChildEntity`, embedded columns and class-level
 
 ### Environment variables
 
-The env scan reads source files under the source roots and reports names that
-are UPPER_SNAKE_CASE: starting with a letter and ending with a letter or digit
-(`grepEnvUsage` in `cli/shared-source.mjs`). A name built at runtime, such as
-`os.Getenv(key)`, is not seen in any language. Each form is matched only in
-files of its own language.
+The env scan reads source files under the source roots and reports names in
+UPPER_SNAKE_CASE: a name starts with a letter and ends with a letter or digit
+(`grepEnvUsage` in `cli/shared-source.mjs`). DocGuard does not see a name built
+at runtime, such as `os.Getenv(key)`, in any language. DocGuard matches each
+form only in files of its own language.
 
 | Language | Forms read |
 |---|---|
@@ -287,9 +311,11 @@ files of its own language.
 | Rust | `env::var("X")`, `env::var_os("X")` |
 | PHP | `getenv("X")`, `$_ENV["X"]`, Laravel's `env("X")` |
 | C# | `Environment.GetEnvironmentVariable("X")` |
+| C, C++, Objective-C, Objective-C++ | `getenv("X")`, `std::getenv("X")`, `secure_getenv("X")` |
+| Swift | `ProcessInfo.processInfo.environment["X"]` |
 
-Env reads inside templated YAML, such as a Rails `database.yml` with ERB, are
-not read.
+DocGuard does not read env reads inside templated YAML, such as a Rails
+`database.yml` with ERB.
 
 ### Imports and the module graph
 
@@ -305,13 +331,14 @@ the symbol map.
 
 ### Tests
 
-| Language | Test files recognised | Test cases counted |
+| Language | Test files recognized | Test cases counted |
 |---|---|---|
 | JavaScript, TypeScript | `*.test.*`, `*.spec.*`, files under `__tests__/` | `it(` and `test(` calls; with a syntax tree in the metrics check |
 | Python | `test_*.py`, `*_test.py`, `tests.py` | `def test_` functions |
 | Go | `*_test.go` | Top-level `func Test` functions (subtests are not counted) |
 | Ruby | `*_spec.rb`, `*_test.rb` | `it`, `test` and `specify` lines, in the generated test inventory |
-| Java, Kotlin | `*Test`, `*Tests`, `*Spec`, `*IT` (`.java`, `.kt`), for requirement traceability only | - |
+| Java, Kotlin | `*Test`, `*Tests`, `*Spec`, `*IT` (`.java`, `.kt`), and any code file under a `test/` or `tests/` directory (a Maven or Gradle `src/test/` at any depth) | - |
+| Apex | `*Test.cls`, `*Tests.cls`, `*_Test.cls`, `Test_*.cls`, or a `.cls` that declares `@isTest` (Test-Spec reads the annotation) | - |
 | Rust | Files under `tests/`, for requirement traceability only | - |
 
 Counts are declared cases, not executed ones: a case inside a loop or a
@@ -372,6 +399,7 @@ manifest could have shown it:
 | PHP | `composer.json` | MongoDB |
 | C# | `*.csproj` | Redis, PostgreSQL, MySQL, MongoDB, DynamoDB |
 | Java, Kotlin | `pom.xml`, `build.gradle` | None |
+| Apex | `sfdx-project.json` (Salesforce DX) | None |
 
 Every ecosystem also detects the databases it can see, such as `redis` in
 `requirements.txt` or `pynamodb`. The third column is narrower because the
@@ -383,8 +411,8 @@ are read in every language.
 
 ### External services
 
-`docguard generate --plan` names the third-party services a project depends on
-by matching dependency names from every detected manifest against a fixed list
-(`integrations.mjs`): cloud providers, databases, payments, auth, AI, messaging,
-observability, search, queues and storage. It reads dependency names only, not
-code.
+`docguard generate --plan` names the third-party services that a project depends
+on. It matches dependency names from every detected manifest against a fixed
+list (`integrations.mjs`): cloud providers, databases, payments, auth, AI,
+messaging, observability, search, queues and storage. It reads dependency names
+only, not code.

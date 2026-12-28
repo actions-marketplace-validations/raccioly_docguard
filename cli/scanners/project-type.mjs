@@ -8,21 +8,21 @@
  * these facts.
  *
  * Supported ecosystems:
- *   JS/TS · Python · Rust · Go · Java/Kotlin · Ruby · PHP · C#/.NET
+ *   JS/TS · Python · Rust · Go · Java/Kotlin · Ruby · PHP · C#/.NET · Salesforce DX (Apex)
  *
  * Zero NPM dependencies — minimal manifest parsing with Node.js built-ins.
  */
 
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { resolve, join, relative, dirname, basename } from 'node:path';
-import { shouldIgnore, relPosix, isNonProductDir } from '../shared-ignore.mjs';
+import { DEFAULT_IGNORE_DIRS, shouldIgnore, relPosix, isNonProductDir } from '../shared-ignore.mjs';
+import { fileKind } from '../shared-file-kind.mjs';
 import { hasWorkerConfig, isPagesProject } from '../shared-source.mjs';
 
-const IGNORE_DIRS = new Set([
-  'node_modules', '.git', '.next', 'dist', 'build', 'coverage', 'target',
-  '.cache', '__pycache__', '.venv', 'venv', 'vendor', '.turbo', '.vercel',
-  'bin', 'obj', '.gradle', '.idea', 'cdk.out', '.claude',
-]);
+// The shared build-output and package-cache set, plus `venv` (a virtualenv by convention) and `bin`, which this
+// scanner has always left out. A nested checkout is another project's manifests (specs/100-file-kinds).
+const IGNORE_DIRS = new Set([...DEFAULT_IGNORE_DIRS, 'venv', 'bin']);
+const isNestedCheckout = (root, dir, name) => fileKind(relPosix(root, join(dir, name)), {}, { asDirectory: true, root, kinds: ['nested-checkout'] }).kind !== 'own';
 
 // Manifest filename → ecosystem language.
 const MANIFESTS = [
@@ -41,6 +41,8 @@ const MANIFESTS = [
   { file: 'build.gradle.kts', lang: 'Kotlin' },
   { file: 'Gemfile', lang: 'Ruby' },
   { file: 'composer.json', lang: 'PHP' },
+  // Salesforce DX (docguard.field-report-fixes#FR-007): the manifest of an Apex project.
+  { file: 'sfdx-project.json', lang: 'Apex' },
 ];
 
 function readSafe(p) { try { return readFileSync(p, 'utf-8'); } catch { return ''; } }
@@ -56,7 +58,7 @@ function findManifests(projectDir, maxDepth = 4, config = {}) {
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const e of entries) {
       if (e.isDirectory()) {
-        if (IGNORE_DIRS.has(e.name) || e.name.startsWith('.')) continue;
+        if (IGNORE_DIRS.has(e.name) || e.name.startsWith('.') || isNestedCheckout(root, dir, e.name)) continue;
         // v0.26 (Bug #1): skip non-product dirs (tests/fixtures/examples/…) by
         // DEFAULT. A fixture `package.json` declaring express or a `py_app`
         // requirements.txt with flask must never set the PROJECT's stack/kind.
@@ -225,13 +227,14 @@ const NET_HTTP_SERVER = /\.\s*(?:HandleFunc|Handle)\s*\(|\bhttp\s*\.\s*(?:Listen
  */
 function servesNetHttp(dir) {
   let seen = 0;
+  const root = resolve(dir);
   const walk = (d, depth) => {
     if (depth > 6 || seen >= 2000) return false;
     let entries;
     try { entries = readdirSync(d, { withFileTypes: true }); } catch { return false; }
     for (const e of entries) {
       if (e.isDirectory()) {
-        if (IGNORE_DIRS.has(e.name) || e.name.startsWith('.') || e.name === 'testdata' || isNonProductDir(e.name)) continue;
+        if (IGNORE_DIRS.has(e.name) || e.name.startsWith('.') || e.name === 'testdata' || isNonProductDir(e.name) || isNestedCheckout(root, d, e.name)) continue;
         if (walk(join(d, e.name), depth + 1)) return true;
       } else if (e.isFile() && e.name.endsWith('.go') && !e.name.endsWith('_test.go')) {
         if (++seen > 2000) return false;
@@ -242,6 +245,26 @@ function servesNetHttp(dir) {
     return false;
   };
   return walk(dir, 0);
+}
+
+/** Does a Salesforce DX package directory hold Lightning (`lwc/`, `aura/`) or Visualforce (`pages/`) UI? */
+function salesforceHasUi(dir) {
+  const manifest = readJson(join(dir, 'sfdx-project.json')) || {};
+  const packages = (Array.isArray(manifest.packageDirectories) ? manifest.packageDirectories : [])
+    .map(p => p && typeof p.path === 'string' ? p.path : null).filter(p => p && !p.includes('..'));
+  const UI = new Set(['lwc', 'aura', 'pages']);
+  const walk = (d, depth) => {
+    if (depth > 4) return false;
+    let entries;
+    try { entries = readdirSync(d, { withFileTypes: true }); } catch { return false; }
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name.startsWith('.') || IGNORE_DIRS.has(e.name)) continue;
+      if (UI.has(e.name)) return true;
+      if (walk(join(d, e.name), depth + 1)) return true;
+    }
+    return false;
+  };
+  return (packages.length ? packages : ['force-app']).some(p => walk(join(dir, p), 0));
 }
 
 function has(deps, ...names) {
@@ -289,19 +312,33 @@ function classify(lang, dir, deps, { webSdk = false } = {}) {
     else if (existsSync(join(dir, 'main.go')) || existsSync(join(dir, 'cmd'))) kind = 'service';
   } else if (lang === 'Java' || lang === 'Kotlin') {
     if (has(deps, 'spring-boot-starter-web', 'spring-boot-starter', 'org.springframework.boot:spring-boot-starter-web')) { framework = 'Spring Boot'; kind = 'api'; }
+    // docguard.analysis-disclosure#FR-005: a Mule application is a pom with mule-application packaging.
+    else if (/<packaging>\s*mule-application\s*<\/packaging>/.test(readSafe(join(dir, 'pom.xml')))) { framework = 'MuleSoft'; kind = 'platform'; }
   } else if (lang === 'Ruby') {
     if (has(deps, 'rails')) { framework = 'Rails'; kind = 'webapp'; }
     else if (has(deps, 'sinatra')) { framework = 'Sinatra'; kind = 'api'; }
   } else if (lang === 'PHP') {
     if (has(deps, 'laravel/framework')) { framework = 'Laravel'; kind = 'webapp'; }
     else if (has(deps, 'symfony/framework-bundle')) { framework = 'Symfony'; kind = 'webapp'; }
+  } else if (lang === 'Apex') {
+    // docguard.field-report-fixes#FR-007: Lightning or Visualforce UI makes it a web app; without UI
+    // the kind is `platform`, which no project type maps to, so `projectType` stays `unknown`.
+    framework = 'Salesforce DX';
+    kind = salesforceHasUi(dir) ? 'webapp' : 'platform';
   } else if (lang === 'C#') {
     // The regex used to be tested against '' and never matched (docguard.php-dotnet-routes#FR-008).
     if (webSdk || has(deps, 'Microsoft.AspNetCore.App')) { framework = 'ASP.NET Core'; kind = 'api'; }
   }
 
-  return { framework, kind };
+  return { framework, kind, routeReader: !NO_ROUTE_READER.has(framework) };
 }
+
+/**
+ * Frameworks DocGuard names but reads no route of (docguard.analysis-disclosure#FR-005): their name alone
+ * must not make API-Surface apply, or every such project would apply and examine nothing under strict.
+ * @implements docguard.analysis-disclosure#FR-005
+ */
+export const NO_ROUTE_READER = new Set(['Salesforce DX', 'MuleSoft']);
 
 // ORM, UI and auth libraries worth naming next to the framework
 // (docguard.js-ts-extraction#FR-008): a Next.js app's React, its Drizzle or
@@ -382,6 +419,7 @@ function buildEcosystem(projectDir, m) {
     manifest: relative(resolve(projectDir), path) || m.file,
     dir: relative(resolve(projectDir), m.absDir) || '.',
     framework: cls.framework,
+    routeReader: cls.routeReader,
     libraries: jsLibraries(lang, deps, cls.framework),
     kind: kind || cls.kind || 'library',
     deps,

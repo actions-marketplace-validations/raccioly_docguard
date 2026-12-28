@@ -22,13 +22,16 @@ import { existsSync, readFileSync, mkdirSync } from 'node:fs';
 import { resolve, basename, dirname } from 'node:path';
 import { execSync, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { authoringLines } from '../authoring-contract.mjs';
 import { c } from '../shared.mjs';
 import { computeApiSurfaceDrift } from '../validators/api-surface.mjs';
 import { applyMechanicalFixes } from '../writers/mechanical.mjs';
 import { loadFixMemory } from '../writers/fix-memory.mjs';
+import { labelContext, unreleasedState } from '../shared-labels.mjs';
 import { safeWrite } from '../writers/generate-io.mjs';
 import { runGuardInternal } from './guard.mjs';
 import { readAgentSurface, commandHint } from '../agent-surface.mjs';
+import { glossaryDocuments, glossaryPath } from '../shared-glossary.mjs';
 
 /**
  * Compatibility entry point for the former API deletion writer.
@@ -55,7 +58,7 @@ export function applyApiSurfaceWrites(projectDir, config) {
 // ── Document Quality Definitions ───────────────────────────────────────────
 // What each doc SHOULD contain, and what to look for in the codebase
 
-const DOC_EXPECTATIONS = {
+export const DOC_EXPECTATIONS = {
   __proto__: null,
   'docs-canonical/ARCHITECTURE.md': {
     label: 'Architecture',
@@ -77,12 +80,9 @@ RESEARCH STEPS:
 6. Identify external dependencies and what role they play
 
 WRITE THE DOCUMENT:
-- System Overview: 2-3 sentences on what this project does and who uses it
-- Component Map: Table of each module/directory with its responsibility
-- Layer Boundaries: Which layers can import from which (draw import rules)
-- Data Flow: How a request/command flows through the system
-- Key Design Decisions: Why the architecture is the way it is
-- Technology Choices: List frameworks/tools and why they were chosen
+Use one ## heading per section, named as below.
+${authoringLines('docs-canonical/ARCHITECTURE.md').join('\n')}
+- Key Design Decisions (recommended): why the architecture is the way it is
 
 FORMAT: Use the docguard metadata header (version, status, last-reviewed).
 IMPORTANT: Use REAL file paths, REAL module names, REAL dependency names. No placeholders.`,
@@ -108,6 +108,8 @@ RESEARCH STEPS:
 6. If no database: document the config file format (.docguard.json, etc.)
 
 WRITE THE DOCUMENT:
+Use one ## heading per section, named as below.
+${authoringLines('docs-canonical/DATA-MODEL.md').join('\n')}
 - If database project: Document each table with columns, types, constraints, indexes, relationships
 - If config-driven: Document each config file format with all fields, types, defaults, and validation rules
 - If API project: Document request/response shapes
@@ -137,11 +139,8 @@ RESEARCH STEPS:
 6. Look for CORS configuration, rate limiting, input validation
 
 WRITE THE DOCUMENT:
-- Auth Mechanism: What auth does this project use? (OAuth, JWT, API key, none, etc.)
-- Secrets Inventory: List all secrets/env vars needed (names only, never values)
-- Secrets Storage: Where are secrets stored? (.env, Vault, AWS Secrets Manager, etc.)
-- Permissions/RBAC: What roles exist? What can each role do?
-- Security Boundaries: What is trusted vs untrusted input?
+Use one ## heading per section, named as below.
+${authoringLines('docs-canonical/SECURITY.md').join('\n')}
 - .gitignore Audit: Confirm sensitive files are excluded from version control
 - If CLI tool with no auth: State explicitly "No authentication required — this is a local CLI tool"
 
@@ -168,12 +167,8 @@ RESEARCH STEPS:
 6. Look for CI config that runs tests (.github/workflows/)
 
 WRITE THE DOCUMENT:
-- Test Framework: What testing tool is used and why
-- Test Structure: Where tests live, naming conventions
-- Test Commands: Exact commands to run unit, integration, E2E tests
-- Critical Flows: List the 5-10 most important things that MUST be tested
-- Coverage: Current coverage and target thresholds
-- CI Integration: How tests run in CI/CD
+Use one ## heading per section, named as below.
+${authoringLines('docs-canonical/TEST-SPEC.md').join('\n')}
 
 IMPORTANT: Reference REAL test files. If there are no tests yet, document what SHOULD be tested.`,
   },
@@ -231,9 +226,9 @@ RESEARCH STEPS:
 6. Look for setup scripts in scripts/ or Makefile
 
 WRITE THE DOCUMENT:
-- Prerequisites: Node version, package manager, any system deps
-- Setup Steps: Exact commands from clone to running (git clone → npm install → npm run dev)
-- Environment Variables: Table of all env vars (name, required/optional, description, example value — never real secrets)
+Use one ## heading per section, named as below.
+${authoringLines('docs-canonical/ENVIRONMENT.md').join('\n')}
+- In Environment Variables, a table: name, required/optional, description, example value (never a real secret)
 - If CLI with no env vars: State "No environment variables required"
 - Common Issues: Known gotchas during setup
 
@@ -470,7 +465,7 @@ function collectIssues(projectDir, config) {
         autoFixable: false,
         fix: {
           action: 'improve',
-          ai_instruction: `Improve ${filePath}. ${quality.failedSignals.join('. ')}.\nRun: docguard fix --doc ${basename(filePath, '.md').toLowerCase()} --format prompt`,
+          ai_instruction: `${[`Improve ${filePath}.`, ...quality.failedSignals.map(signal => `${signal}.`)].join(' ')}\nRun: docguard fix --doc ${basename(filePath, '.md').toLowerCase()} --format prompt`,
         },
       });
     }
@@ -519,7 +514,7 @@ function collectIssues(projectDir, config) {
   const changelogPath = resolve(projectDir, config.requiredFiles.changelog);
   if (existsSync(changelogPath)) {
     const content = readFileSync(changelogPath, 'utf-8');
-    if (!content.includes('[Unreleased]') && !content.includes('## [')) {
+    if (!content.includes('[Unreleased]') && !content.includes('## [') && unreleasedState(content, labelContext(config)) === 'missing') {
       issues.push({
         type: 'empty-changelog',
         severity: 'warning',
@@ -586,9 +581,54 @@ function assessDocQuality(content, expectations) {
 
 // ── Deep Document Prompt Generator ─────────────────────────────────────────
 
+/**
+ * What the glossary should hold, in the shape of a DOC_EXPECTATIONS entry. It is not in that table:
+ * the table also drives the scan of `fix` for canonical documents, and a glossary is not one (its
+ * path is configurable and a project may not have one by choice).
+ * @implements docguard.glossary-and-plain-writing#FR-019
+ */
+const GLOSSARY_EXPECTATIONS = {
+  label: 'Glossary',
+  purpose: 'Give each concept of the project one name: a table of the term to Use, the terms to Avoid and what it Means, so DocGuard can report a document that uses another word',
+  aiResearchInstructions: `
+RESEARCH STEPS:
+1. Read the project documents listed above (README, canonical documents, the documentation folders)
+2. List every concept that is named two or more ways ("spec" and "specification", "config" and "configuration", a product name written in two spellings)
+3. Choose ONE term for each concept WITH THE MAINTAINER: ask which word the project wants; do not decide alone
+4. Write one table row per concept: | Use | Avoid | Meaning |. Put the chosen term in Use, the other words in Avoid separated by commas, and one sentence in Meaning
+5. If the file has a "docguard:glossary-proposals" comment, move each accepted proposal into the table and delete the rest of the comment
+6. Keep each Use term once, and never list a word as both Use and Avoid
+7. Run \`docguard guard\` and fix the Glossary findings (GLS001 lists each document and line that still uses an Avoid term)`,
+};
+
+function generateGlossaryPrompt(projectDir, config, { json = false } = {}) {
+  const target = glossaryPath(projectDir, config);
+  const action = target.exists ? 'IMPROVE' : 'CREATE';
+  const projectType = config.projectType || 'unknown';
+  const projectName = config.projectName || basename(projectDir);
+  const docs = glossaryDocuments(projectDir, config);
+  const lines = [
+    `\nYou are documenting the project "${projectName}" (a ${projectType} project).`,
+    `Project directory: ${projectDir}\n`,
+    `TASK: ${action} the file ${target.rel}`,
+    `PURPOSE: ${GLOSSARY_EXPECTATIONS.purpose}\n`,
+    docs.length
+      ? `DOCUMENTS TO READ (${docs.length}): ${docs.slice(0, 12).map(d => d.rel).join(', ')}${docs.length > 12 ? `, and ${docs.length - 12} more` : ''}\n`
+      : 'DOCUMENTS TO READ: none found yet; write the glossary from the project README and code.\n',
+    GLOSSARY_EXPECTATIONS.aiResearchInstructions.trim(),
+    `\nVALIDATION: After writing, run \`npx docguard-cli guard\` and check that the Glossary validator reports no GLS001, GLS002 or GLS003.`,
+  ];
+  if (json) {
+    console.log(JSON.stringify({ doc: target.rel, action, projectType, prompt: lines.join('\n').trim() }, null, 2));
+    return;
+  }
+  for (const line of lines) console.log(line);
+}
+
 function generateDocPrompt(projectDir, config, docName, { json = false } = {}) {
   // Normalize doc name: "architecture" → "docs-canonical/ARCHITECTURE.md"
   const normalized = docName.toLowerCase().replace(/\.md$/, '');
+  if (normalized === 'glossary') return generateGlossaryPrompt(projectDir, config, { json });
   const mapping = {
     'architecture': 'docs-canonical/ARCHITECTURE.md',
     'data-model': 'docs-canonical/DATA-MODEL.md',
@@ -606,7 +646,7 @@ function generateDocPrompt(projectDir, config, docName, { json = false } = {}) {
   const filePath = mapping[normalized];
   if (!filePath) {
     console.error(`${c.red}Unknown document: ${docName}${c.reset}`);
-    console.error(`${c.dim}Available: architecture, data-model, security, test-spec, environment, api-reference${c.reset}`);
+    console.error(`${c.dim}Available: architecture, data-model, security, test-spec, environment, api-reference, glossary${c.reset}`);
     process.exit(1);
   }
 
@@ -654,7 +694,6 @@ function generateDocPrompt(projectDir, config, docName, { json = false } = {}) {
 // ── Auto-Fix (skeleton creation only) ──────────────────────────────────────
 
 function autoFixIssues(projectDir, config, issues) {
-  let fixed = 0;
   const autoFixable = issues.filter(i => i.autoFixable);
 
   if (autoFixable.length === 0) return 0;
@@ -664,16 +703,27 @@ function autoFixIssues(projectDir, config, issues) {
     mkdirSync(docsDir, { recursive: true });
   }
 
+  const candidateFiles = (config?.requiredFiles?.canonical || [
+    'docs-canonical/ARCHITECTURE.md',
+    'docs-canonical/DATA-MODEL.md',
+    'docs-canonical/SECURITY.md',
+    'docs-canonical/TEST-SPEC.md',
+    'docs-canonical/ENVIRONMENT.md',
+  ]).filter(Boolean);
+  const beforeMissing = candidateFiles.filter(rel => !existsSync(resolve(projectDir, rel)));
+
   try {
     const cliPath = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'docguard.mjs');
-    execFileSync(process.execPath, [cliPath, 'init', '--dir', projectDir], {
+    execFileSync(process.execPath, [cliPath, 'init', '--dir', projectDir, '--skeleton', '--skip-prompts'], {
       encoding: 'utf-8',
       stdio: 'pipe',
     });
-    fixed = autoFixable.length;
-  } catch { /* init may partially succeed */ }
-
-  return fixed;
+    const created = beforeMissing.filter(rel => existsSync(resolve(projectDir, rel))).length;
+    return created;
+  } catch (err) {
+    console.error(`${c.yellow}⚠ docguard fix --auto: skeleton init failed (${err.message})${c.reset}`);
+    return beforeMissing.filter(rel => existsSync(resolve(projectDir, rel))).length;
+  }
 }
 
 // ── Output ─────────────────────────────────────────────────────────────────

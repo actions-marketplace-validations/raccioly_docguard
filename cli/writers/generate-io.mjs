@@ -7,26 +7,64 @@
  * motion, zero behavior change.
  */
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync, copyFileSync } from 'node:fs';
-import { resolve, dirname, basename, join } from 'node:path';
+import { existsSync, lstatSync, realpathSync, readFileSync, readdirSync, writeFileSync, mkdirSync, copyFileSync } from 'node:fs';
+import { resolve, dirname, basename, join, relative, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inspectSections } from './sections.mjs';
+import { committedBytes } from '../shared-git.mjs';
+import { labelContext } from '../shared-labels.mjs';
+import { languageReadyScaffold } from '../shared-scaffold.mjs';
 
 const TEMPLATES_DIR = fileURLToPath(new URL('../../templates/', import.meta.url));
 const GENERATED_MARKER_RE = /^[ \t]*<!--\s*docguard:generated\s+true\s*-->[ \t]*$/m;
 
 /**
  * True for a document DocGuard wrote and nobody has edited: one marked
- * `docguard:generated true`, or an init template still byte-identical to its
- * template apart from the dates init stamps. A person's document is never
- * DocGuard's, so its overwrite keeps a backup.
+ * `docguard:generated true`, or an init template still byte-identical to what
+ * `init` writes from it, apart from the dates init stamps: the template, with
+ * its `docguard:heading` markers and, for `pt` and `es`, its headings in that
+ * language (spec 104 FR-023). A hand-translated copy is a person's document,
+ * and a person's document is never DocGuard's, so its overwrite keeps a backup.
+ * @implements docguard.document-languages#FR-023
  */
 export function isDocguardAuthored(docPath, content) {
   if (GENERATED_MARKER_RE.test(content)) return true;
   const template = join(TEMPLATES_DIR, `${basename(docPath)}.template`);
   if (!existsSync(template)) return false;
   const norm = (text) => String(text).replace(/\r\n/g, '\n').replace(/\b\d{4}-\d{2}-\d{2}\b|YYYY-MM-DD/g, '<date>');
-  try { return norm(readFileSync(template, 'utf-8')) === norm(content); } catch { return false; }
+  try {
+    const raw = readFileSync(template, 'utf-8');
+    // What `init` can have written: the template, with its markers in English (also
+    // the output for a language with no built-in set), and in each built-in language.
+    // An exact match with one of these, nothing a person could have changed.
+    const written = new Set([raw, ...[null, 'pt', 'es'].map(language => languageReadyScaffold(basename(docPath), raw, language && labelContext({ docs: { language } })))].map(norm));
+    return written.has(norm(content));
+  } catch { return false; }
+}
+
+const BACKUP_STAMP_RE = /^\.\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.bak$/;
+
+/**
+ * Can `filePath`'s content be recovered without one more timestamped backup?
+ * Only when that is certain: an earlier timestamped backup holds the same
+ * bytes, HEAD holds them for this path, or the write keeps every line of a
+ * Markdown document outside the section bodies DocGuard regenerates. A copy
+ * per run otherwise filled a documentation directory (issue 769). Backups are
+ * skipped, never deleted: one can be the only copy of an uncommitted edit.
+ * @implements docguard.pending-change-and-backup-fixes#FR-001
+ */
+function alreadyRecoverable(filePath, content, nextContent) {
+  if (nextContent !== null && /\.md$/i.test(filePath) && preservesUnownedContent(content, nextContent)) return true;
+  const bytes = readFileSync(filePath);
+  const dir = dirname(filePath);
+  const name = basename(filePath);
+  for (const sibling of readdirSync(dir)) {
+    if (!sibling.startsWith(name) || !BACKUP_STAMP_RE.test(sibling.slice(name.length))) continue;
+    const path = join(dir, sibling);
+    const stat = lstatSync(path);
+    if (stat.isFile() && stat.size === bytes.length && readFileSync(path).equals(bytes)) return true;
+  }
+  return Boolean(committedBytes(filePath)?.equals(bytes));
 }
 
 /**
@@ -53,6 +91,7 @@ export function backupFile(filePath, nextContent = null) {
     if (existsSync(bak)) {
       const prior = readFileSync(bak, 'utf-8');
       if (prior !== content) {
+        if (alreadyRecoverable(filePath, content, nextContent)) return;
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
         copyFileSync(filePath, `${filePath}.${stamp}.bak`);
         return;
@@ -62,14 +101,119 @@ export function backupFile(filePath, nextContent = null) {
   } catch { /* backup failure is non-fatal */ }
 }
 
+export class WritePathError extends Error {
+  constructor(message, exitCode = 1) {
+    super(message);
+    this.name = 'WritePathError';
+    this.code = 'EWRITE_PATH';
+    this.exitCode = exitCode;
+  }
+}
+
+function canonicalPath(targetPath) {
+  let cur = resolve(targetPath);
+  const trailing = [];
+  while (true) {
+    try {
+      lstatSync(cur);
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        const parent = dirname(cur);
+        if (parent === cur) return resolve(targetPath);
+        trailing.unshift(basename(cur));
+        cur = parent;
+        continue;
+      }
+      throw err;
+    }
+    let baseReal;
+    try {
+      baseReal = realpathSync(cur);
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        throw new WritePathError(`Refusing to write through dangling symlink: ${targetPath}`);
+      }
+      throw err;
+    }
+    return trailing.length ? join(baseReal, ...trailing) : baseReal;
+  }
+}
+
+function inferProjectRoot(startDir) {
+  let cur = resolve(startDir);
+  while (true) {
+    if (existsSync(join(cur, '.docguard.json')) || existsSync(join(cur, '.git'))) return cur;
+    const parent = dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+export function isInsideProject(projectDir, file) {
+  const rootAbs = resolve(projectDir);
+  const targetAbs = resolve(rootAbs, String(file));
+  const rel = relative(rootAbs, targetAbs);
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return false;
+  try {
+    const rootReal = canonicalPath(rootAbs);
+    const parentReal = canonicalPath(dirname(targetAbs));
+    const parentRel = relative(rootReal, parentReal);
+    if (parentRel.startsWith('..') || isAbsolute(parentRel)) return false;
+    let stat = null;
+    try { stat = lstatSync(targetAbs); } catch (err) {
+      if (err?.code !== 'ENOENT') return false;
+    }
+    if (stat && stat.isSymbolicLink()) {
+      let targetReal;
+      try { targetReal = realpathSync(targetAbs); } catch { return false; }
+      const targetRel = relative(rootReal, targetReal);
+      if (!targetRel || targetRel.startsWith('..') || isAbsolute(targetRel)) return false;
+    }
+  } catch { return false; }
+  return true;
+}
+
+export function resolveWriteTarget(filePath, projectDir = null) {
+  const absPath = resolve(filePath);
+  const rootAbs = projectDir ? resolve(projectDir) : inferProjectRoot(dirname(absPath));
+  const rootReal = rootAbs ? canonicalPath(rootAbs) : null;
+  const parentReal = canonicalPath(dirname(absPath));
+  if (rootReal !== null) {
+    const parentRel = relative(rootReal, parentReal);
+    if (parentRel.startsWith('..') || isAbsolute(parentRel)) {
+      throw new WritePathError(`Refusing to write outside project root: ${filePath}`);
+    }
+  }
+
+  let st = null;
+  try { st = lstatSync(absPath); } catch (err) {
+    if (err?.code !== 'ENOENT') throw err;
+  }
+  if (st && st.isSymbolicLink()) {
+    let targetReal;
+    try { targetReal = realpathSync(absPath); } catch {
+      throw new WritePathError(`Refusing to write through dangling symlink: ${filePath}`);
+    }
+    const boundary = rootReal || parentReal;
+    const targetRel = relative(boundary, targetReal);
+    if (!targetRel || targetRel.startsWith('..') || isAbsolute(targetRel)) {
+      throw new WritePathError(`Refusing to write through symlink outside project: ${filePath}`);
+    }
+    return targetReal;
+  }
+  return absPath;
+}
+
 /**
  * Safe write — creates a .bak backup before overwriting existing files.
  * Call this instead of raw writeFileSync when generating docs.
  */
-export function safeWrite(filePath, content) {
-  mkdirSync(dirname(filePath), { recursive: true });
-  backupFile(filePath, content);
-  writeFileSync(filePath, content, 'utf-8');
+export function safeWrite(filePath, content, opts = null) {
+  const projectDir = opts && typeof opts === 'object' ? opts.projectDir : null;
+  const target = resolveWriteTarget(filePath, projectDir);
+  mkdirSync(dirname(target), { recursive: true });
+  backupFile(target, content);
+  writeFileSync(target, content, 'utf-8');
 }
 
 /**
@@ -115,15 +259,17 @@ export function preservesUnownedContent(before, after) {
  * safeWrite and keeps its backup (Constitution VI).
  * @implements docguard.generated-docs-consistency#FR-009
  */
-export function writeOwnedSections(filePath, before, after) {
-  if (before === null || before === undefined || !existsSync(filePath)) return safeWrite(filePath, after);
+export function writeOwnedSections(filePath, before, after, opts = null) {
+  const projectDir = opts && typeof opts === 'object' ? opts.projectDir : null;
+  const target = resolveWriteTarget(filePath, projectDir);
+  if (before === null || before === undefined || !existsSync(target)) return safeWrite(target, after, { projectDir });
   if (before === after) return;
-  if (isDocguardAuthored(filePath, before) && preservesUnownedContent(before, after)) {
-    mkdirSync(dirname(filePath), { recursive: true });
-    writeFileSync(filePath, after, 'utf-8');
+  if (isDocguardAuthored(target, before) && preservesUnownedContent(before, after)) {
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(target, after, 'utf-8');
     return;
   }
-  safeWrite(filePath, after);
+  safeWrite(target, after, { projectDir });
 }
 
 /**

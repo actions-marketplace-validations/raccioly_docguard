@@ -14,12 +14,15 @@
  * @implements docguard.document-lifecycle#FR-013
  */
 
+import { SCAFFOLD_CHECKED, isUneditedScaffold, scaffoldTemplateName } from '../shared-scaffold.mjs';
 import { existsSync, readFileSync } from 'node:fs';
-import { resolve, relative, basename, extname } from 'node:path';
+import { relative, resolve, basename, extname } from 'node:path';
+import { resolveStatePath } from '../shared-state-paths.mjs';
 import { TRACE_MAP, isTraceableSource } from '../shared-trace-patterns.mjs';
-import { walkFiles as sharedWalkFiles, listCanonicalDocs } from '../shared-ignore.mjs';
+import { DEFAULT_IGNORE_DIRS, walkFiles as sharedWalkFiles, listCanonicalDocs } from '../shared-ignore.mjs';
 /** @implements docguard.adoption-workflow-integrity#FR-006 */
 import { mkFinding, resultFromFindings } from '../findings.mjs';
+import { contractFields } from '../shared-result-contract.mjs';
 import { tokenize } from '../shared-diff.mjs';
 import { rankBySimilarity } from '../shared-ir.mjs';
 import {
@@ -34,6 +37,9 @@ import {
 } from '../shared-requirements.mjs';
 import { readRetirementManifest } from '../scanners/retirement-manifest.mjs';
 import { collectRequirementIds, getRequirementDocPaths } from '../scanners/requirement-docs.mjs';
+import { labelContext } from '../shared-labels.mjs';
+import { classifyRequirementIds, describeSkipped, hasPlaceholderSlot } from '../shared-requirement-ids.mjs';
+import { sample } from '../shared-project-evidence.mjs';
 
 export { collectRequirementIds };
 import { docAnnotationsIn } from '../scanners/doc-references.mjs';
@@ -42,6 +48,7 @@ import {
   trustedSpecLifecycleIndex,
   uncommittedPlannedSpecLifecycleIndex,
 } from '../scanners/spec-registry.mjs';
+import { codeExtensions } from '../shared-languages.mjs';
 
 /**
  * Optional graphify interop (github.com/Graphify-Labs/graphify, MIT).
@@ -108,11 +115,8 @@ function buildTestCorpus(projectDir, projectFiles, { maxFiles = 250, maxTokens =
   return corpus;
 }
 
-const IGNORE_DIRS = new Set([
-  'node_modules', '.git', '.next', 'dist', 'build', 'coverage',
-  '.cache', '__pycache__', '.venv', 'vendor', '.turbo', '.vercel',
-  '.amplify-hosting', '.serverless',
-]);
+// The shared build-output and package-cache set (specs/100-file-kinds), plus two hosting output folders.
+const IGNORE_DIRS = new Set([...DEFAULT_IGNORE_DIRS, '.amplify-hosting', '.serverless']);
 
 
 /**
@@ -125,6 +129,38 @@ const IGNORE_DIRS = new Set([
  * errors/warnings arrays from the same findings array.
  * @returns {{ errors: string[], warnings: string[], passed: number, total: number }}
  */
+/**
+ * Whether Traceability's kind of check belongs to the project: it applies when the project declares a
+ * requirement, by the definition Requirement-Anchors uses (an FR, NFR, SC or REQ ID with real text in a spec
+ * or requirement document; never a template row, a decision, an open item, a task or a design element).
+ * With no requirement there is nothing to trace to a test, and a project is not asked to invent one.
+ * @implements docguard.strict-by-default#FR-006
+ */
+export function applies(projectDir, config = {}) {
+  const custom = Boolean(config.traceability?.requirementPattern);
+  const all = [...collectRequirementIds(projectDir, config, requirementPatterns(config)).values()];
+  const { requirements: real, placeholders, skipped } = classifyRequirementIds(all, { custom, labels: labelContext(config) });
+  const skippedText = describeSkipped(skipped);
+  if (real.length > 0) {
+    const counted = custom ? 'ID(s) read by traceability.requirementPattern' : 'FR/NFR/SC/REQ requirement ID(s)';
+    return { applies: true, evidence: `${real.length} ${counted} are declared (${sample(real.map(d => d.specId ? `${d.specId}#${d.id}` : d.id))})` };
+  }
+  const docs = existsSync(resolve(projectDir, 'docs-canonical')) ? ' (docs-canonical/ is there, but Traceability traces requirements, and a document alone has none)' : '';
+  if (placeholders) return { applies: false, evidence: `no requirement ID is declared: ${placeholders} requirement line(s) are template placeholders (such as "System MUST [capability]")${docs}` };
+  if (skipped.size) return { applies: false, evidence: `no requirement ID is declared: the IDs found are not requirements (${skippedText} identifier(s))${docs}` };
+  return { applies: false, evidence: `no requirement ID is declared in a spec or requirement document${docs}` };
+}
+
+function traceabilityContract(projectDir, config, performed, found) {
+  return contractFields({
+    performed, found, ran: `traced ${performed} requirement(s) to tests`,
+    decide: () => applies(projectDir, config),
+    empty: (decision) => decision.applies
+      ? { emptyCause: 'needs-content', note: 'Traceability found requirement IDs but traced none of them to a test.', howToConfigure: 'Reference each requirement from a test with `@req <spec-id>#FR-001`, or a requirement ID test label.' }
+      : { note: `Traceability compared nothing because ${decision.evidence}.`, howToConfigure: 'Nothing to configure unless the project declares requirements: then write them as `- **FR-001**: The system MUST …` in a spec, and reference each from a test with `@req <spec-id>#FR-001`.' },
+  });
+}
+
 export function validateTraceability(projectDir, config) {
   const findings = [];
   let passed = 0;
@@ -133,7 +169,7 @@ export function validateTraceability(projectDir, config) {
   const docsDir = resolve(projectDir, 'docs-canonical');
   if (!existsSync(docsDir) && getRequirementDocPaths(projectDir, config).length === 0) {
     // No docs-canonical dir at all — structure validator handles this
-    return resultFromFindings([], { passed: 0, total: 0 });
+    return { ...resultFromFindings([], { passed: 0, total: 0 }), ...traceabilityContract(projectDir, config, 0, false) };
   }
 
   // Build set of required doc basenames from config
@@ -221,7 +257,15 @@ export function validateTraceability(projectDir, config) {
         .some(f => existsSync(resolve(projectDir, f)) || existsSync(f));
     }
 
-    if (hasSource) {
+    // docguard.field-report-fixes#FR-015: STR006 already reports a document that is still the template, and
+    // a scaffold that names no code is that same cause. One finding per cause.
+    const template = scaffoldTemplateName(config, relative(projectDir, docPath).replaceAll('\\', '/'));
+    let unedited = false;
+    if (!hasSource && SCAFFOLD_CHECKED.includes(template)) {
+      try { unedited = isUneditedScaffold(readFileSync(docPath, 'utf-8'), template); } catch { unedited = false; }
+    }
+
+    if (hasSource || unedited) {
       passed++;
     } else {
       findings.push(mkFinding({
@@ -270,7 +314,7 @@ export function validateTraceability(projectDir, config) {
   passed += reqResult.passed;
   total += reqResult.total;
 
-  const result = resultFromFindings(findings, { passed, total });
+  const result = { ...resultFromFindings(findings, { passed, total }), ...traceabilityContract(projectDir, config, reqResult.examined, findings.length > 0) };
   result.requirementCoverage = reqResult.requirementCoverage;
   return result;
 }
@@ -294,7 +338,10 @@ function validateRequirementTraceability(projectDir, config, projectFiles) {
   const patterns = requirementPatterns(config);
 
   // ── Step 1: Collect requirement IDs from documentation ──
-  const reqIds = collectRequirementIds(projectDir, config, patterns);
+  // A template row ("System MUST [capability]") is not a requirement: it is neither traced nor reported. A bare ID with
+  // no text is still traced, as it always was.
+  const labels = labelContext(config);
+  const reqIds = new Map([...collectRequirementIds(projectDir, config, patterns)].filter(([, def]) => !hasPlaceholderSlot(def, labels)));
   const retiredReqIds = loadRetiredRequirementIds(projectDir);
   const lifecycleIndex = trustedSpecLifecycleIndex(projectDir);
   const uncommittedPlannedIndex = uncommittedPlannedSpecLifecycleIndex(projectDir);
@@ -340,7 +387,7 @@ function validateRequirementTraceability(projectDir, config, projectFiles) {
       // Try to recover a likely-but-unannotated test via TF-IDF cosine.
       let softHint = '';
       let softText = uncommittedPlanned
-        ? 'The on-disk lifecycle registry says this requirement is planned, but .docguard-specs.json is not a clean tracked Git artifact. Restore it to its committed state, or commit the registry and its current spec artifacts, before treating the requirement as deferred; do not add an @req marker merely to silence this warning.'
+        ? `The on-disk lifecycle registry says this requirement is planned, but ${resolveStatePath(projectDir, 'specs').rel} is not a clean tracked Git artifact. Restore it to its committed state, or commit the registry and its current spec artifacts, before treating the requirement as deferred; do not add an @req marker merely to silence this warning.`
         : `Review existing tests for this requirement. If a test verifies it, add an @req ${key} annotation or requirement ID test label; write a test only if behavioral coverage is actually missing.`;
       const queryText = location.text && location.text.length > reqId.length ? location.text : reqId;
       if (!uncommittedPlanned && testCorpus === null) testCorpus = buildTestCorpus(projectDir, projectFiles);
@@ -387,6 +434,8 @@ function validateRequirementTraceability(projectDir, config, projectFiles) {
 
   return {
     findings, passed, total,
+    // Requirements examined: each one traced to a test (or not), and each one a planned spec defers.
+    examined: applicableRequirements + deferred,
     requirementCoverage: {
       discovered: reqIds.size,
       applicable: applicableRequirements,
@@ -461,7 +510,7 @@ export function scanTestFilesForReferences(projectDir, projectFiles, patterns) {
  */
 function scanDocAnnotations(projectFiles, projectDir) {
   const map = new Map();
-  const CODE_EXT = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.py', '.rb', '.go', '.rs', '.java']);
+  const CODE_EXT = codeExtensions(); // specs/107-language-registry
 
   for (const relPath of projectFiles) {
     const ext = extname(relPath);

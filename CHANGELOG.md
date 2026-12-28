@@ -7,6 +7,1261 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Code-Comment Integrity (`codeComments`, spec 127, `docguard.code-comment-integrity`)**: added the default-on `codeComments` validator (`cli/validators/code-comments.mjs`, `cli/scanners/code-comments.mjs`, `VALIDATOR_REGISTRY`) with deterministic AST checks for doc-comment parameter drift (`CMT001`, JS/TS + Python, supporting destructured `opts` patterns), AST-verified commented-out code blocks (`CMT002`), and diff-scoped stale leading comments (`CMT003`), plus opt-in `codeComments.mode: "pointers-only"` (`CMT004`), `docguard init --pointers-only`, a default minimal-verifiable-comments rule in generated `AGENTS.md`, synthetic benchmark pairs for `CMT001` and `CMT002`, and the standalone comment-ablation benchmark harness (`benchmarks/agent-context/comment-ablation.mjs`).
+
+### Changed
+
+- **`guard --changed-only` checks the commit you are making (spec 128, `docguard.pending-change-and-backup-fixes`, issue 769).** Exit codes: a hook or job that runs `--changed-only --fail-on-warning` can now exit 1 on DSP001, and one without `--warnings-exit-zero` can exit 2.
+  - Diff-Suspicion (DSP001) joins the `--changed-only` validators. Before, it ran there only when its severity was `high`.
+  - Without `--since`, when a tracked file differs from `HEAD`, the compared range is `HEAD` to the working tree. Before, DSP001 read the previous commit (`HEAD~1..HEAD`), so a removal was reported one commit late. A clean tree, `--since <ref>` and the full guard compare the same range as before. In CI, pass `--since`.
+  - Outside `strict`, `validators.<key>: false` now turns a validator off under `--changed-only` too, as it does in a full guard.
+
+### Fixed
+
+- **Backups no longer pile up beside a document (spec 128, issue 769).** After the first `.bak`, DocGuard writes a timestamped copy only when the write would replace content that neither `HEAD` nor another timestamped copy holds. A write that only refreshes DocGuard-owned sections adds no copy. DocGuard never deletes a backup, so remove copies from earlier versions by hand.
+- **`generate --from-speckit --force` keeps your original `REQUIREMENTS.md` backup (spec 128).** The second run used to replace it.
+- **DSP001 ignores the words of a removed comment (spec 128, issue 769)** in JavaScript, TypeScript and Python, also when the same file has a real code change. Strings and Python docstrings still count. This only removes findings.
+
+## [0.55.0] - 2026-12-16
+
+### Upgrading from 0.54
+
+These changes can affect a pipeline. Some runs exit differently, and some print different text.
+
+- Exit codes: an unknown option, a `--format` value that the command does not support, or a `--dir` that does not exist now exits 1 with a message (JSON with `--format json`), before the command runs. Before, DocGuard ignored them. A mistyped `--fail-on-warnng` dropped the gate in silence. Ratchet refusals still exit 2.
+- Exit codes: `guard` and `ci` now print `⛔ BLOCKED` when a check that applies examined nothing. Before, the text said PASS or "commit with confidence" beside exit 4. The exit codes do not change: `guard` exits 4 and `ci` exits 1.
+- Exit codes: `docguard ci --threshold` with a value that is not a whole number (`80%`, `85.5`) now exits 1. The 0.54.0 notes said 2. The JSON `exitCode` says 1 too.
+- Exit codes: the GitLab component now passes a `ci` run that has only warnings, as `guard` does. Exit 2 becomes 0 unless `fail_on_warning` is true.
+- Exit codes: the pre-commit framework hooks now run `guard --warnings-exit-zero`. Warnings (exit 2) no longer block a commit or a push. Errors still block.
+- Exit codes: `action.yml` now prints an error when `guard` exits 3 (no `.docguard.json`). The exit code does not change.
+- Exit codes: the GitHub Action runs `command: audit` as `guard`, and runs `command: ci` as `docguard ci`. For `ci`, `score-threshold` sets `--threshold` and `fail-on-warning` sets `--fail-on-warning`. Exit 1 fails the step, and exit 2 (warnings only) passes with a warning.
+- Exit codes: `ci --warnings-exit-zero` is new, so a hook can run `ci` and let warnings (exit 2) pass. The hook-manager lines that DocGuard prints now include the flag.
+
+### Added
+
+- **Macros the C and C++ reader ignores (spec 124, `docguard.ignore-macros`, refs issue 740).** Exit codes: nothing changes unless you set the new key. With the key, a C or C++ file that uses a listed macro can parse where it did not before. REF003 can then report names that file lacks, and it stops reporting the file as `partial` (only partly read). Anchor fingerprints of code that uses a listed name can change.
+  - The key `anchors.treeSitter.ignoreMacros` lists macro names, such as an SDK's `AAX_CALLBACK` and `AAX_OVERRIDE`.
+  - Before the opt-in tree-sitter tier parses C or C++ source, DocGuard replaces each listed name with spaces. A file such as `static Gain* AAX_CALLBACK Create();` then parses. Before, it was read as plain words.
+  - Only whole identifiers change. Comments, strings and preprocessor lines are kept, and every line and column stays the same. Other languages are never changed.
+  - Anchors, REF003 and the `native-initializer` evidence adapter (it reads C and C++ initializers) all read the same text.
+  - An invalid value is a configuration error, like every other one: it stops every command with exit code 1. A value is invalid when it is not a list, when a name is not a C identifier, or when it has more than 1,000 names.
+
+- **New options and help pages.** `docguard generate --doc <name>` generates one document only. An unknown name exits 1 and lists the names. `docguard init --with agents --sync` and `--check` replace `docguard agents --sync` and `--check`: they sync or check the agent files without any scaffolding. The old forms still run and print a notice. `diagnose`, `explain`, `report`, `watch`, `demo` and `hooks` have their own `--help` pages, and each alias (`audit`, `setup`, `agents`, `hooks`, `badge`, `llms`, `publish`, `impact`) prints a note and the page of its target.
+
+### Fixed
+
+- **Pre-0.55 code cleanup (spec 125, FR-012 to FR-027, #763).**
+  - `docguard hooks` and `init --with hooks` in a project that is set up install only the hook. They no longer scaffold again.
+  - `diagnose` names the document in its `fix --doc` commands. `demo` grades on the same scale as `score`.
+  - Every schema `$id`, and every `$schema` in `configs/*.json`, is a `https://raccioly.github.io/docguard/schemas/…` URL.
+  - A message, help text or template line that names a legacy state file now also names its `.docguard/` location.
+  - Under strict, "Not honored" lists only the `validators: false` entries that the project or its profile wrote.
+  - PSR002 reads "If `a` (or `b`) exists" as one condition. It no longer reports it as two. This removes findings.
+  - `llms.txt` and `llms-full.txt` describe each document with its curated line, else its first plain sentence, else nothing. No description repeats the file name.
+  - The `init --baseline` line says that a baselined finding no longer fails guard, while a check that examined nothing still exits 4.
+  - American spelling extends to "capitalized", "colored" and "license". The `.pre-commit-hooks.yaml` comments and the extension command files match the code.
+- **Code fixes from the 0.54 audit (spec 125, `docguard.audit-code-fixes`).** The exit code changes are in "Upgrading from 0.54". Nothing else changes an exit code.
+  - After `upgrade --consolidate-state` and a commit, `anchors` no longer reports ANC010 or ignores its cache. The nine state files and `.docguard/.gitignore` are exempt. Any other tracked file under `.docguard/` still makes the cache untrusted.
+  - The configuration schema accepts all six profiles that `init --profile` writes (`cli`, `library` and `enterprise-ai` were rejected).
+  - The Spec Kit extension scripts read guard's JSON. `docguard-check-docs.sh --verbose` accepts every guard exit code 0 to 4. `docguard-suggest-fix.sh` reads `guard --format json` instead of the text output.
+  - `action.yml` says that `score` and `grade` are set only for `command: score`, and `result` only with `format: json` too.
+  - The AGENTS.md that `init` writes runs `docguard <command>` or `npx docguard-cli <command>`. `npx docguard` named a package that does not exist.
+  - Shipped command and skill files match the code: grade thresholds (A from 80), `init` profiles and flags, `guard` flags and exit codes, `score --alcoa`, `specs complete`, `fix --doc`. `init --help` and `guard --help` list `enterprise-ai`, `--yes` and `--fail-on-warning`.
+  - Every `$schema` URL DocGuard writes (`https://raccioly.github.io/docguard/schemas/…`) resolves. The schemas are published under `docs/schemas/`.
+  - American spelling in shipped messages, skills and comments. Finding messages keep their text, so committed baselines still match.
+- **`specs reanchor` works for a spec that an agent completed (#758).** Before, it rolled back with "re-anchored registry does not match the resulting repository". It now keeps the agent approver's keys in the order the registry projection writes them.
+- **The ANC010 advice no longer says `git rm --cached -r .docguard` (#759).** That command would untrack the committed state files that `upgrade --consolidate-state` moves into `.docguard/`. The finding help, `docguard explain ANC010` and the validator's suggestion now say to untrack only a tracked file that is not a state file or `.docguard/.gitignore`. The finding message is unchanged, so committed baselines still match.
+- **The MCPB manifest says 37 validators.** Its long description said 27.
+
+### Documentation
+
+- **Public text audit after 0.54.0 (spec 126, #755 and #757).** The pages, the README translations and `docs-canonical/` now agree with the CLI. This covers exit codes, the six profiles, the pre-commit hooks, the `docs/schemas/` files and the counts of commands, validators and tools.
+- **One tagline.** The README, its translations, the Pages site and the FAQ call DocGuard "the enforcement tool for Canonical-Driven Development (CDD)". It matches `package.json` and `pyproject.toml`.
+- **Two flags are now documented.** `sync --tests` reconciles the TEST-SPEC Source-to-Test Map. `retire --superseded-by` names the document that replaces retired material.
+- **`agents --sync` and `agents --check` point to `init --with agents --sync` and `--check`.** The Deprecated forms table, the README and its translations say so.
+- **One page for the action inputs.** `docs/guides/ci.md` lists `command: ci`, `score-threshold` and `fail-on-warning` for it.
+- **Hook lines for husky, lefthook and similar managers use `--warnings-exit-zero`, for `guard` and for `ci`.** `STANDARD.md` no longer shows a separate `docguard audit` scan: `audit` is a permanent alias of `guard`. Its config example uses the schema URL and the config version that `init` writes.
+- **The text-quality note is exact.** DocGuard skips passive voice and Flesch readability for every language but English. For Portuguese and Spanish it measures negation, conditions, compound sentences and ambiguous pronouns.
+
+### Maintenance
+
+- TestGuard is pinned to 0.27.0 (#754).
+- Forty stale TestGuard claim anchors point at the current code (#760).
+
+### Commits
+
+- chore(specs): approve specs 123 to 126 as implemented (#764)
+- docs: pre-0.55.0 cleanup of the public text (#762)
+- fix: pre-0.55 code cleanup (spec 125 FR-012 to FR-027) (#763)
+- test(llms): the bundle check survives the release cut (#761)
+- fix(anchors): ANC010 advice keeps committed .docguard/ state files (#759)
+- chore(claims): repoint 40 stale TestGuard fault anchors; excuse one removed by spec 102 (#760)
+- docs: follow the spec 125 code fixes (ANC010 row, pre-commit hooks, profiles, schemas) (#757)
+- fix(specs): re-anchor the records PR 756 stranded; reanchor keeps an agent approver's key order (#758)
+- fix: code fixes from the 0.54 audit (spec 125) (#756)
+- docs: public text audit after 0.54.0 (spec 126) (#755)
+- docs: pin TestGuard 0.27.0 (#754)
+- feat: anchors.treeSitter.ignoreMacros, C and C++ macro names the tree-sitter tier ignores (spec 124) (#753)
+
+## [0.54.0] - 2026-12-15
+
+### Upgrading from 0.53
+
+**Exit codes.** Two changes, and one new option.
+
+- `docguard ci --threshold` with a value that is not a whole number (`80%`, `85.5`, `notanumber`) now stops with exit 2 and an error. Before, `80%` was read as 80 and `85.5` as 85.
+- `docguard guard --warnings-exit-zero` (or `"enforcement": { "mode": "strict", "warningsExitZero": true }` in `.docguard.json`) makes a run that only has warnings exit 0 instead of 2. It is off unless you set it.
+- `docguard guard --fail-on-warning` makes a run that has warnings exit 1. It is off unless you set it.
+- Nothing else changes exit codes by default, except the findings below.
+
+**Findings that can change.** A run that passed on 0.53 can report one of these on 0.54.
+
+- SEC010 asks git whether `.env` is ignored. A `.env` that git tracks now warns, even when `.gitignore` lists it.
+- Secret patterns now run on config files and on `.env.*` files.
+- `docguard guard --changed-only` includes edits that are not committed yet.
+- DocGuard follows symlinks that stay inside the repository. A symlink that points nowhere is reported as not read.
+- SPR013 checks the approver of a spec only when that spec is approved.
+- DSY003 understands Next.js App Router routes, so a documented route is no longer reported.
+- `guard --changed-only` also runs a validator that you set to `severity: high`. It does the same for a validator that owns a code you set to `high` in `findingSeverity`. The quick set may leave such a validator out.
+
+**New behavior.**
+
+- The HTTP server of `docguard mcp` answers 403 to a request whose `Host` header is not allowed. On a loopback bind only loopback names are allowed. On another bind only that address is allowed. Behind a proxy, set `--allowed-hosts <csv>` or `DOCGUARD_ALLOWED_HOSTS`.
+- The npm package no longer includes `docs/` or `CHANGELOG.md`. The release age check reads `releaseDate` in `package.json`.
+- `docguard score` no longer prints the full ALCOA+ table. Use `docguard score --alcoa`. The `enterprise` profile still prints it, and JSON output is unchanged.
+- `docguard init --baseline` does not write a baseline when a check could not read part of the project (a coverage gap). It says so and tells you how to write it later.
+- The Docker image runs as the non-root user `node`.
+
+**Opt in features.** `--warnings-exit-zero`, `score --alcoa`, `init --yes` and `init --baseline`, and `upgrade --consolidate-state` do nothing until you use them.
+
+### Added
+
+- **Day 1 setup (spec 121, `docguard.dx-onboarding-and-ux`).**
+  - `docguard init --yes` (`-y`) skips the questions.
+  - `docguard init --write` writes the canonical docs it found, plus a starter `CHANGELOG.md` and `DRIFT-LOG.md`.
+  - `docguard init --baseline` records today's findings so only a new finding fails.
+- **A shorter `score` (spec 121).** `docguard score` prints one ALCOA+ line. `docguard score --alcoa` prints the full table, and the JSON, report and MCP output keep all `alcoa` fields.
+- **A grouped `--help` (spec 121).** `docguard --help` groups the commands as Everyday core, Everyday fix and AI tools, AI navigation and diagnostics, and Enterprise governance. `docguard <command> --help` prints that command's own page.
+- **One `.docguard/` home for state files (spec 121).** DocGuard reads `.docguard/<name>` first and falls back to the old root name for all nine state files. `docguard upgrade --consolidate-state` shows the move, and `--write` does it. New projects still write the root names until you run it.
+- **Warning exit options (spec 121).** `docguard guard` accepts `--warnings-exit-zero` and `--fail-on-warning`. The same choice can live in `enforcement.warningsExitZero`.
+- **Two MCP search tools (spec 122, `docguard.benchmarks-and-mcp-retrieval`).** `docguard_search_docs` finds ranked sections in canonical docs, specs and instruction files. `docguard_requirement` returns a requirement with its spec status, `@implements` anchors and `@req` tests. Both stay inside the project root and skip files that git ignores.
+- **Ten more measured validators (spec 122).** The precision corpus grows from 41 to 61 cases and now measures 16 validators (95% Wilson lower bound for precision: 0.889741). The agent benchmark has a frozen version 4 protocol that adds the MCP tools as a condition.
+
+### Fixed
+
+- **Native trial fixes (spec 123, `docguard.native-trial-fixes`, issue 740).**
+  - REF003 now checks a one word member of a type your project declares, such as `Prepared::Rewind()`.
+  - ENV003 and `docguard diff` skip operating system variables (`PATH`, `HOME`, `TMPDIR`) in code, as they already did in docs. `NODE_ENV` and other app variables are still reported.
+- **Safer writes (spec 119, `docguard.trust-and-safety-fixes`).**
+  - `fix` changes only the version, count or link it was asked to change, and no longer touches other tools, prereleases or outside URLs.
+  - A write that fails part way is rolled back, and a failed rollback is reported.
+  - A write goes through a symlink only when the real target stays inside the project. A symlink that points nowhere or outside is refused.
+  - Fenced code blocks (backticks or tildes) are left alone by the section and API reference writers.
+- **Security fixes (spec 119).**
+  - The GitHub Action runs the pinned `docguard` binary, writes its logs outside your tree, and fails the job on exit 4.
+  - The MCP server no longer exits on a bad request, rejects DNS rebinding on loopback binds, and compares the API key in constant time.
+  - `ratchet` reads only files inside the project.
+  - The security validator reads `.env.*` files and runs the secret patterns on config files.
+- **Command fixes (spec 119).**
+  - `docguard <command> --help` and `-h` reach the right page.
+  - `retire --evidence` reads its value correctly.
+  - `guard --changed-only` includes working tree changes.
+  - `task-context` ranks sections before it cuts the list.
+- **Validator accuracy (spec 119).**
+  - Code readers now handle multi line Zod schemas, Go, Java, Kotlin and Rails schemas, Python f-strings and `match`, PHP heredocs, and Rust raw strings. They also find TypeScript import cycles through `import type`.
+  - DQ001, DQ010 and the reference checks ignore fenced code, front matter and `https://` links.
+  - SPK010 skips `.git/`.
+  - The freshness check reads long git histories without failing.
+
+### Changed
+
+- **Faster guard (spec 120, `docguard.fast-core-and-architecture`).** A run reads each file, git fact and parsed tree once and shares them between validators. On this repository `guard` went from 10.3 s to 7.1 s.
+- **One validator list (spec 120).** Validator names, defaults and the `--changed-only` set live in `cli/validator-registry.mjs`. Each command loads only when you call it.
+- **A smaller package (spec 120).** The package went from 1.84 MB to 1.46 MB because it no longer includes `docs/` and `CHANGELOG.md`. Doc links in the README now point to GitHub.
+
+### Maintenance
+
+- The repository `AGENTS.md` is under 8 KB. The longer command and TestGuard notes moved to `docs/contributing-agents.md`.
+- The pattern lexer is split into `cli/scanners/lexer/` modules. Behavior is the same.
+
+### Budgets
+
+The agent task and `docguard_task_context` replies grew for two reasons. First, they now score all specs and `AGENTS.md`. Before, they dropped specs after the first 32 files (spec 119, FR-009). Second, they gain a `pointers` section (spec 122). The tool list grew because of the two new tools.
+
+A `Budget-Exempt:` line means that the size limit for one reply was raised on purpose. The release tool reads these lines, so the format is fixed. Each line names the reply and gives the reason.
+
+Budget-Exempt: bytes:mcp:tools/list — +1.8 KB (+18.5%) is two new MCP tools, `docguard_search_docs` and `docguard_requirement` (spec 122); their names, descriptions and input schemas are part of the list.
+Budget-Exempt: bytes:agent-task:as-built — +2.8 KB (+13%) measured on this repository: the task payload gains a `pointers` section (8 implementation files tagged for the task's requirements; empty at v0.53.0) and 1.3 KB more `excerpts` (spec 122).
+Budget-Exempt: bytes:agent-task:spec-lifecycle — +4.7 KB (+21.6%) measured on this repository: `pointers` grows from empty to 8 implementation files (2.5 KB) and `excerpts` by 1.4 KB (spec 122).
+Budget-Exempt: bytes:mcp:docguard_task_context — +5.2 KB (+22%) measured on this repository: the same `pointers` and `excerpts` growth as the spec-lifecycle agent task, run with the same task text (spec 122).
+
+### Commits
+
+- feat: four phase overhaul, specs 119 to 122 (#746)
+- test, benchmarks: fix the two CI failures on main after specs 119-122 (#747)
+- maint: 2026-12-14 — REF003 one-word members, OS env vars in ENV003 (issue 740 trial) (#748)
+- docs(spec-119): describe the write-through symlink behavior of safeWrite (#749)
+
+## [0.53.0] - 2026-12-14
+
+### Added
+
+- **Declarations from C and C++ (spec 118, `docguard.native-declarations`).** Issue 740, items 1 and 2. Works only when the opt-in tree-sitter tier is configured with the `c` or `cpp` grammar (`anchors.treeSitter.artifacts`); without it nothing changes.
+  - **REF003** (warn, `escalate`): a canonical document names a call (`applyLimiter()`), a C++ qualified name (`Type::name`) or a `k` constant (`kGain`) that no C or C++ file declares or uses and that no other code file mentions. Parse trees ignore comments, so a name left only in a comment does not count. A qualified name in a namespace the project does not declare (`std::`, `juce::`) is external and not checked. A C or C++ file that does not parse counts as plain words, and the check says how many. Measured on a labeled corpus of 35 findings: precision 0.914 (32 true, 3 false: external names the code never touches), Wilson 95% lower bound 0.776. REF003 is not in the gating benchmark and stays a warning.
+  - **`native-initializer`** evidence adapter: `.docguard-evidence.json` can point at a C or C++ constant's initializer, and a field of a braced initializer, so "default 3 dB" is contradicted by `{ "gain_db", -24.0f, 24.0f, 0.0f }`. Combines with `equals`. Without the tier, the declaration is inconclusive, never verified.
+  - Guard's `unanalyzed` list drops C and C++ from `declarations` when the tier reads them, and otherwise names the setting that turns the reader on (`enable`).
+
+Exit codes: unchanged without the tier. With the tier on, REF003 is a warning, so a project with no other warning exits 2 where it exited 0.
+
+### Fixed
+
+- **Field report fixes, issues 740 and 741 (spec 117, `docguard.field-report-740-741`).**
+  - **PSR002** no longer reports paths that exist. A backup copy keeps its suffix (`x.py.bak` was read as `x.py`). "A/B" shorthand such as `DESIGN.md/dry_run.py` is not read as one path. A sub-folder path such as `Resources/bridge.py` resolves when a tracked file ends with it. A path that matches nothing is still reported.
+  - **SEC001 to SEC004**: a value that says demo, sample or test, in a file or folder named demo, seed, fixture, example or sample (`'demo-studio'` in `demo/seed.mjs`), is a low-confidence warning with `context: demo`, not a failure. Either signal alone still fails, so a real credential in a seed script, or a demo password in product code, is still an error.
+  - **MET003** and the other count checks treat a section under a dated heading (`## Handoff (2026-12-01)`), or a Handoff, History or Session log heading, and its subsections, as history. The next heading at the same level is checked again.
+  - **Objective-C and Objective-C++**: `@implements` and `@req` tags in `.m` and `.mm` files are read (C and C++ lexers). A tag in a code language the anchor scanner cannot read is new **ANC012** (warn), never skipped silently. The symbol-existence search now covers every code extension in the language registry (it missed `.hpp`, `.hh`, `.cc`, `.cxx`, `.m` and `.mm`). The env scan reads `getenv` in C, C++, Objective-C and Objective-C++, and `ProcessInfo.processInfo.environment` in Swift.
+  - **Guard names what it did not verify.** `unanalyzed` gains the capability `declarations` for every code language DocGuard reads no declarations from, such as C, C++, Objective-C++ and Swift. The text output says that documented symbols and values in them are not verified.
+
+Exit codes: a project whose only failure was a demo value in a demo place no longer exits 1. No other change.
+
+### Changed
+
+- **A possible secret in product code fails by default (spec 116, `docguard.product-secrets-fail`).** Under the default strict enforcement, SEC001 to SEC006 in product code is now an error even when `security` is not turned on (`enforcement.source: strict-product-secret`). Before, it was a warning unless the project turned `security` on. A secret in a test path stays a warning, a project that turned `security` on keeps its intrinsic errors, and `findingSeverity` still sets one code's level exactly. The explicit opt-out is `"enforcement": { "mode": "strict", "productSecrets": "warn" }`; every run then reports the count (`strict.demotedProductSecrets`) and how to make them fail again. Four false-positive shapes found by the A/B are fixed first: SEC005 and SEC006 now carry `context` (a test file no longer counts as product), `name-test.js` and `name_test.mjs` are test files, a provider key whose body is one repeated character is a placeholder, and a password keyword inside a string literal (message text) is a low-confidence warning.
+
+Exit codes: changed. A strict project with a possible secret in product code, and `security` not turned on, now exits 1 where it exited 2 or 0. Set `"productSecrets": "warn"` to keep the old behavior.
+
+### Removed
+
+- **The Jules triage workflow** (`.github/workflows/jules-triage.yml`) and its API glue (`.github/scripts/jules-triage.mjs`). Actions policy blocks `pull_request_target`, so it failed at startup on every pull request, and the Jules routines it served were retired on 2026-10-11. The policy in `.github/scripts/jules-policy.mjs` stays, run by `.jules/preflight.mjs` and `auto-merge.yml`. Repository maintenance only; the published package is unchanged.
+
+### Commits
+
+- feat: C and C++ declarations through the tree-sitter tier (spec 118, #740) (#743)
+- fix: field report fixes for issues 740 and 741 (spec 117) (#742)
+- feat: product secrets fail by default, agents record completion here, Jules triage removed (#739)
+
+## [0.52.0] - 2026-12-07
+
+### Added
+
+- **The ratchet gate (spec 115, `docguard.ratchet-gate`, issue 731).** New `docguard ci --ratchet [file]` and `docguard ratchet --update`: the score, the blocking findings and each validator's failures (total minus passed) may not get worse than the committed ratchet file (`.docguard-ratchet.json`), with no second analysis. With `--ratchet` the exit code is 0 (nothing worse), 1 (worse) or 2 (cannot compare). `--base <ref>` reads the ratchet file as committed at a ref, so a push compares with the commit before it, and a lowered ratchet file fails. Validators that depend on the clock (freshness, generated-staleness, suppressions) or on the last commit (diff-suspicion) carry `volatile` in the `ci` JSON and are reported, not gated, unless `ratchet.gate` lists them. `.docguard-ratchet-exceptions.json` holds reasoned exceptions, printed on every run. A ratchet from another DocGuard version needs `ratchet --update`. A validator the ratchet records that no longer runs is worse unless an exception names it. In CI, pass `--base <target branch ref>`: the bare form compares with the checkout's own ratchet file and prints that it is not protected. `--ratchet` with `--threshold`, `--fail-on-warning` or `--fail-on-inconclusive` is refused (exit 2); `--base` may not start with `-`, and ratchet files stay inside the project. The glossary now names the two files: the finding baseline (`.docguard.baseline.json`) and the ratchet file; spec 110's text and the `init --with ci` workflow comment say "warning gate" for the first, so "ratchet" means only the second.
+
+Exit codes: unchanged without `--ratchet`. With it, 0, 1 or 2 as above.
+
+- **Required references and the trace row (spec 114, `docguard.required-references`, issue 730).** New config key `specFirst.references`: reference kinds a governed change must cite as well as its spec, each a regular expression with its own exemption line (`Work-Item-Exempt: <reason>`). A missing kind makes `specs require` uncovered (exit 1) and is listed in `missingReferences`. An optional `existsCommand`, supplied by the pipeline, runs once per cited id without a shell, with the id as its last argument; exit 0 means it exists, a program that cannot start or times out makes the result inconclusive (exit 2). DocGuard makes no network call. A pattern with a back-reference, a quantifier inside a quantified group, or over 200 characters is refused before it runs; guard reports it as new **SPR015** (warn). `specs require --format json` carries `trace` (Spec IDs, requirement IDs, work items, and the tests that carry `@req` for them), described by the new `schemas/docguard-spec-first-result.schema.json`.
+
+Exit codes: unchanged. Without `specFirst.references`, `specs require` decides exactly as before; its JSON gains `referenceChecks`, `missingReferences`, `unresolvedReferences` and `trace`.
+
+- **Spec IDs from the folder (spec 113, `docguard.spec-ids-from-path`, issue 729).** New config key `specRegistry.idFrom: "path"`, with an optional `specRegistry.idPrefix`: a spec without a `**Spec ID**` line gets `<idPrefix><folder>`, and with `specKit.specRoots` each folder a `*` matched is a segment (`synth.billing.001-export`). A declared ID always wins. The registry records a derived ID with `idSource: "path"` and keeps it while the spec's path is unchanged. Two equal IDs, declared or derived, are SPR002 and block `specs --write`. `specs --check` lists the derived IDs (JSON `derivedIds`). One resolver, `cli/scanners/spec-ids.mjs`, gives every reader a spec's ID. New **SPR014** (warn): `idFrom` or `idPrefix` is invalid.
+
+Exit codes: unchanged. A project that does not set `specRegistry.idFrom` gets no new finding, and its registry is byte-identical.
+
+- **Agent approvals (spec 111, `docguard.agent-approvals`, issue 636).** The registry can record who approved a spec and who completed it: `approvedBy: { kind: person | agent, role, model?, evidence? }` on `reviewed.lifecycle` (`specs approve`) and on each completion outcome (`specs complete`, `complete --stale`, an attested `specs reanchor`). New flags `--as person|agent`, `--role`, `--model` and `--evidence <path>` (a tracked file that holds the review). New config key `specs.approvers` (`{ "approve": [...], "complete": [...] }`, each a list of `person` and `agent`) decides which kinds each step accepts. Absent, every step accepts a person only, and a record without `approvedBy` reads as a person, so nothing changes for a project that sets nothing: a plain `specs approve` or `specs complete` writes the same registry as before. New blocker **SPC009**: the step does not accept that kind, `--as agent` has no `--role`, `--evidence` is not a tracked file, or `specs.approvers` is invalid; nothing is written. New warning **SPR013** (disposition `act`, never gates): a recorded approver the policy does not accept for its step (a hand edit, or a policy narrowed after agents approved), or an invalid `specs.approvers`. `specs approve --all --plan` and `specs complete --all --plan` list the kinds their step accepts, and the approve plan prints the `--as agent` form of each command when agents are accepted. The Spec Kit extension's `complete` command tells an agent to declare `--as agent` and to leave the step to a person when the project does not accept agents.
+
+Exit codes: unchanged. A project that sets nothing gets no new finding. DocGuard 0.51 and older report a registry that carries `approvedBy` as SPR003.
+
+- **Configurable spec roots (spec 112, `docguard.spec-roots`, issue 728).** New config key `specKit.specRoots`: folders that hold spec feature folders, relative to the project root, where a segment may be `*` (for example `docs/features/*/specs`). Set, every check that reads specs uses exactly these folders: Spec-Kit, the registry, traceability, `trace --features`, the spec-first gate (`specs require`), decision records and the spec-artifact path tests, so a repository with one `specs/` folder per area runs from its root. SPK012 compares spec numbers within one root, and its message names full paths. `specKit.newSpecRoot` sets where `generate --spec` writes (default `specs/`). One module, `cli/shared-spec-roots.mjs`, answers where specs live. New **SPK017** (warn): `specRoots` or `newSpecRoot` is invalid; the checks then use the default roots. New **SPK018** (info): a pattern matches no folder. Without the key, each check reads exactly what it read before (`.specify/specs` or `specs` for Spec Kit discovery, both for requirement documents, `specs` for the spec-first gate).
+
+Exit codes: unchanged. A project that does not set `specKit.specRoots` gets no new finding.
+
+- **Lifecycle visibility and the warning gate (spec 110, `docguard.lifecycle-visibility`, issue 636).** New **SPR012** (warn, disposition `act`, never gates): a spec whose `**Status**:` line says Complete, Delivered, Done or Implemented, or whose tasks are all checked, while `.docguard-specs.json` still records `draft` or `planned`; it names the approve and complete commands. `specs --check` ends with a lifecycle summary ("43 specs: 0 approved, 0 delivered"). New read-only `specs approve --all --plan` (the delivery each draft or planned spec's evidence supports, with its command) and `specs complete --all --plan` (every approved open spec, READY or its SPC blockers, one guard run). `ci` names both warning-gate steps (`guard --update-baseline`, then `ci --fail-on-warning`) when warnings pass ungated. `guard` and `ci` JSON carry `blockedBy`, every cause that blocks (`errors`, `unexamined`, `undecided`, `warnings`, `threshold`, `unknown`); `outcome` keeps its values. `init --with ci` writes a new workflow with `--fail-on-warning` and a baseline of today's findings; an existing workflow, and `upgrade`, are unchanged.
+
+Exit codes: unchanged. SPR012 is a new warning: a project with a spec that says done while its registry entry is draft or planned gets one per spec (exit 2 under standard and under strict; it never makes a run fail).
+
+### Changed
+
+- **GitHub Actions pins bumped (Dependabot group, each SHA checked against its official tag).** `sigstore/cosign-installer` 4.1.2 to 4.1.4 (Cosign 3.1.5), `google/osv-scanner-action` reusable workflows 2.7.0 to 2.7.1, and `raccioly/websec-validator` 0.22.3 to 0.25.0 (the action inputs are unchanged). The release-readiness test pins the new cosign-installer SHA.
+
+### Commits
+
+- feat(ci): the ratchet gate (spec 115) (#736)
+- feat(specs): required references and the trace row (spec 114) (#735)
+- feat(specs): spec IDs from the folder (spec 113) (#734)
+- feat(specs): configurable spec roots (spec 112) (#733)
+- feat(specs): agent approvals (spec 111) (#732)
+- feat(specs): lifecycle visibility and the warning gate (spec 110) (#727)
+- chore(deps): bump the all-actions group with 4 updates (#726)
+- chore(deps): bump @babel/parser (#725)
+
+## [0.51.0] - 2026-11-28
+
+### Added
+
+- **Quantities in instruction documents are compared (spec 109, `docguard.documented-quantities`, issue 629, the last part of 628).** The claim extractor now reads the trailing `# comment` of a shell-fence line and a bare `s` unit (`~15s`), so `semanticClaims.count` can grow. New Metrics-Consistency codes: `MET005` (warn), a documented minimum Node.js version that disagrees with `engines.node`; `MET006` (warn), a documented duration for a package-script command above the CI budget of that command (`*_BUDGET_MS`, `timeout-minutes`); `MET007` (informational, no exit-code change), a CI budget ten times or more the documented time. Exit codes: a project with a contradicting Node.js minimum or a documented time above its CI budget gets a new warning (exit 2 under standard, no change under strict).
+
+### Fixed
+
+- **Strict no longer demotes a hardcoded secret when the project turned security on (issue 711, spec 106 `docguard.field-report-fixes`).** From 0.48.0, strict (the default) reported every error of `security` and `architecture` as a warning, even with `"validators": { "security": true }` or the `enterprise` profile, so a committed product credential failed `standard` (exit 1) but not the default (exit 4 or 2). The demotion now applies only when the merged config does not turn the validator on; both the structured and the legacy count paths read the same set. A finding in a test path stays a warning under strict either way (`enforcement.source: strict-test-path`), because a test path never fails a strict build. A project that did not turn security on keeps the warnings, and the text output now prints `N possible secrets in product code are warnings under strict` with the fix; `strict.demotedProductSecrets` carries the count. `SEC001` to `SEC004` and `ARC*` errors change from warn to error for projects that turned the validator on.
+- **Salesforce Apex is read (issues 712 to 714).** One language entry (`cli/shared-languages.mjs`: `.cls`, `.trigger`, `.apex`, id `apex`) feeds every consumer. The secret scan reads Apex and Visualforce (`.page`, `.component`), so `SEC001` to `SEC004` can now fire on them. Apex test classes (`*Test.cls`, `*Tests.cls`, `*_Test.cls`, `Test_*.cls`, or `@isTest`) are tests, and `@req` in them is read, so `TRC004` clears. `sfdx-project.json` is detected as the Salesforce DX ecosystem; `projectType` is `webapp` when the package holds `lwc/`, `aura/` or `pages/`, else `unknown` as before. `SPK008` reads Apex and `*-meta.xml`, matches a metadata file by its API name and matches directory names, so a completed custom-object task is no longer a phantom; a file that quotes the task text (a saved guard report) is no longer evidence.
+- **`TSP007` finds Maven and Gradle module tests (issue 713).** Test-Spec now detects tests with the classifier traceability uses, so `<module>/src/test/java/**` at any depth counts. A project that has such tests and no `TEST-SPEC.md` now has Test-Spec apply, and under strict that is `needs-declaration`.
+- **`SEC001` and `SEC004` no longer fail on values that cannot be credentials (issue 715).** A route path, a URL without credentials (or a query parameter name), a name made of the key's own words (`idp_access_token`) and a dotted label (`auth.refreshAccessToken`) are low-confidence warnings whose message names the shape. A JWT, a URL with `user:pass@` or a credential query value, and high-entropy values stay errors. Storybook stories, `test-utils/` and `test-support/` are `context: test-path`; a story is never test coverage.
+- **Guard JSON states its exit decision (issue 716).** `guard --format json` (full and `--compact`) carries `exitCode` and `outcome`; `ci --format json` carries `exitCode` and `outcome` (`pass`, `warnings`, `blocked`). `errors` keeps its meaning (intrinsic counts). New schemas `schemas/docguard-guard-result.schema.json` and `schemas/docguard-ci-result.schema.json`. The ci summary says "1 validator applies".
+- **`DCV003` no longer lists `docs/` or a folder of only documents as a source directory, and `TRC002` no longer repeats `STR006` for an unedited scaffold (issue 717).**
+
+- **One language registry for every scanner (spec 107, `docguard.language-registry`).** Each scanner used to keep its own list of source extensions, each a different subset, so Apex (and Swift, Kotlin, Elixir, Dart, C# in some of them) was read by one check and missed by the next. `cli/shared-languages.mjs` now has one entry per language, and every check that asks "is this file code?" reads it: TODO tracking (`TDO*`), drift comments (`DRF*`), freshness (`FRS*`), docs-diff, reference existence, changelog, diff suspicion, traceability, anchors, Spec Kit task evidence (`SPK008`), the secret scan (`SEC*`), doc ownership, AI-DLC, the instruction audit (`PSR*`), `generate`, `trace`, `verify`, `impact`, `watch` and the hooks. Lists tied to one parser (env reads, Spring routes, ORM schemas, Docs-Sync, test-name conventions) stay where they are with a written reason, and a test fails for any new private list. A Salesforce DX framework name no longer makes API-Surface apply (no Apex route reader exists).
+- **The secret scan reads config files, and DocGuard says what it did not read (spec 108, `docguard.analysis-disclosure`, issues 718 and 719).** YAML, `.properties`/`.conf`, `appsettings*.json`, Mule flow XML (`src/main/mule/`) and Salesforce Flow variables are read by key, and shell scripts by the code pattern, so `SEC001` to `SEC004` can now fire on a committed `application.yml` password. Placeholders (`${VAR}`, `${secure::key}`, `${{ secrets.X }}`, `{{ .Values.x }}`, `%env()%`, `{cipher}`, `ENC()`, `vault:`) are not reported; a literal default in `${VAR:default}` is. Well-known defaults (`postgres`) and the spec 106 value shapes are low-confidence warnings; lockfiles and `*.example` files are not read; `src/test/resources/` is `test-path`. New informational `SEC012` counts files in a recognized language the scan left out (DataWeave, LWC templates). `guard --format json` carries `unanalyzed` (language, files, the checks that do not read them); the text output prints one line. MuleSoft (`mule-application` packaging) is detected; neither it nor Salesforce DX makes API-Surface apply, and `generate` says the stack has no DocGuard analyzer.
+
+Exit codes: a project with `"security": true` (or `architecture: true`, or the `enterprise` profile) and a product-code secret now exits 1 under strict, as under standard. A Maven or Gradle project with module tests and no `TEST-SPEC.md` can now exit 4 under strict (Test-Spec applies). Fewer `SEC001`/`SEC004` errors can turn an exit 1 into 2 for the shapes above; new `SEC001`/`SEC004` errors in Apex can turn 2 into 1. A project in a language some checks did not read before (Apex, Elixir, Dart, Kotlin, Swift, C# depending on the check) can see new `TDO*`, `DRF*` (an unlogged `DRIFT:` comment is an error, exit 1), `FRS*` and `SEC*` findings, and Doc-Dependency, Requirement-Anchors and Doc-Ownership now apply to it when it has canonical documents, as they do for Java. A committed credential in a config file or shell script is now `SEC001` to `SEC004`, an error, and fails a project that turned security on (exit 1). Changed codes: SEC001, SEC002, SEC003, SEC004, SEC011, SEC012 (new, informational), TSP007, TRC002, TRC004, SPK008, DCV003, TDO002, DRF002, FRS002.
+
+### Commits
+
+- refactor: one language registry, config secret scan and analysis disclosure (specs 107, 108; #718, #719) (#721)
+- feat(metrics): quantities in instruction documents (spec 109, #629, closes #628) (#723)
+- fix: strict secrets, Salesforce Apex, guard exit contract, doc-folder noise (spec 106, #711–#717) (#720)
+
+## [0.50.0] - 2026-11-23
+
+### Added
+
+- **A project glossary, and plain-writing checks from ASD STE100: new validator Glossary (`GLS001` to `GLS004`) and new Doc-Quality codes `DQ009` and `DQ010` (spec 105, `docguard.glossary-and-plain-writing`, issue 706).** This change ADDS findings (warnings only after a project writes a glossary); no existing finding changes, and `DQ001` to `DQ008` are byte-identical.
+  - **Glossary.** `docs/GLOSSARY.md` (or the file `docs.glossary` names; without it, the first of `docs/GLOSSARY.md`, `docs-canonical/GLOSSARY.md` and `GLOSSARY.md`) is a table with Use, Avoid and Meaning columns, several Avoid terms separated by commas. `GLS001` (warn) reports each document that uses an Avoid term in prose, one finding per document and term with the count and the first five lines. Whole words only, case-insensitive except for terms such as `PR` or `GitHub`, regular plurals included; an Avoid term inside a longer Use term (`spec` in `Spec Kit`) is not reported. Code, inline code, links, URLs, file paths, quoted text, blockquotes, HTML comments and the headings DocGuard requires are not checked, nor are the glossary, `CHANGELOG.md`, `DRIFT-LOG.md`, decision records, `specs/` and agent-instruction files. `GLS002` (warn) reports a row it cannot read; `GLS003` (warn) reports a term that is Use in one row and Avoid in another. `GLS004` (informational, no exit-code change) reports a project with no glossary, or with a free-form one that has no Use and Avoid table. Waivers: `<!-- docguard:ignore GLS001 — reason -->` on a line, `<!-- docguard:glossary allow <term> — reason -->` and `<!-- docguard:glossary off — reason -->` for a document. A document in another language than the glossary is reported as `language-not-supported` and never blocks. The validator counts its glossary lookup as a check, so it is never `empty` and never makes a strict run exit 4; it joins strict in 0.50 (`STRICT_ADDITIONS`).
+  - **Starting one.** `docguard init --with glossary` (and `init` when a project has none) writes `docs/GLOSSARY.md` with the table header and no active row; proposals go in an HTML comment, so they raise nothing: synonym pairs whose two forms both appear in your documents (for example `spec` and `specification`, with each count) and frequent capitalized terms. It never overwrites a file. `docguard fix --doc glossary` prints an agent prompt that fills the glossary in. For `docs.language` `pt` or `es` the header is `Usar | Evitar | Significado`.
+  - **`DQ009` (informational, no exit-code change; `findingSeverity.DQ009` makes it a warning): a sentence over the word limit.** 25 words in descriptive text and 20 in a numbered step (`docQuality.sentenceLimit`, `docQuality.stepSentenceLimit`), one finding per document with the count and the first five `line (words)` pairs; `DQ006`, the average, is unchanged. It runs for every language that separates words with spaces. `<!-- docguard:quality sentence-limit 30 — reason -->` sets one document's limit and `sentence-limit off` turns it off. On DocGuard's own documents it reports 8 documents.
+  - **`DQ010` (informational): a numbered step that does not start with a verb** (it starts with an article, a pronoun, a modal or auxiliary verb, or a long "-ing" word). English only; `<!-- docguard:quality step-verbs off — reason -->` turns it off.
+  - **Counts.** Doc-Quality's `total` grows by one per scored document (two when it has a numbered step), and the validator count is 37.
+  - Issue 706 asked for an opt-in `quality.profile: "ste"`; there is no profile key, because new checks join the default since spec 097 and each check has its own markers.
+
+- **Text-quality metrics for Portuguese and Spanish documents: `DQ002`, `DQ003`, `DQ007` and `DQ008` can now appear for them (spec 104 task T033, issue 644).** For a document in `pt` (`pt-BR`, `pt-PT`) or `es` (every `es-*`), by `docs.language` or by its name, Doc-Quality now measures ambiguous pronouns (`DQ002`), compound sentences (`DQ003`), negation load (`DQ007`) and conditional load (`DQ008`) with word lists that the maintainer, a native Portuguese speaker, reviewed and approved on 2026-11-17, and with the same thresholds as English; a project with such documents can therefore see these four warnings, which were skipped for them in 0.49.0, and a metric that ran now counts in `passed` and `total`. Words are matched whole, ignoring case, with accents optional in the text (`nao` counts as `não`) but never invented (`é` is not `e`, `sí` is not `si`, `él` needs its accent). Portuguese `se` counts as a conditional only as the first word of a sentence or right after a comma, never after a hyphen (`configura-se`); `desde que` is included. Passive voice and both Flesch scores stay skipped for every language but English, and negation, conditional, compound and pronoun metrics stay skipped, with the reason `language-not-supported`, for every language other than `pt` and `es`. `<!-- docguard:quality negation-load off -->` and `docQuality.negationLoadThreshold` apply as in English. English results are byte-identical (a differential run on this repository and others). The lists are in `docs/languages.md`.
+
+### Documentation
+
+- **The user docs are rewritten in plain language (light ASD STE100).** README (English, Portuguese and Spanish), `docs/` (quickstart, installation, FAQ, guides, reference, commands, configuration), PHILOSOPHY, CONTRIBUTING, PRIVACY, SECURITY, SUPPORT, COMPARISONS and the technical brief (`docs/docguard-explained.html` and its PDF) now use short sentences, active voice and one term per concept. Sentences over 25 words fell from about 18% to under 10% on most pages. No command, flag, config key, finding code, heading or link changed, and no behavior changed. The canonical docs and the generated findings reference are unchanged.
+
+### Commits
+
+- feat: project glossary and STE100 plain-writing checks (spec 105) (#708)
+- docs: plain-language rewrite of the user docs (light STE100) (#707)
+- docs: 79-second explainer video (#705)
+- feat(docs): text-quality metrics for Portuguese and Spanish, with reviewed word lists (spec 104 T033) (#704)
+
+## [0.49.0] - 2026-11-17
+
+### Added
+
+- **Documents in any language: Portuguese and Spanish projects no longer need English headings, and any other language is reported instead of failing (spec 104, `docguard.document-languages`, issue 644).** DocGuard matched every structural label it looks for in English only, so a team that writes its documents in Portuguese got warnings it could not clear, and a strict run exited 4 over a Test-Spec table it could not read. Labels are now matched by id, in this order: a marker, the English label, a built-in alias, your own alias.
+  - **What an adopter gets.** (1) `docs.language` in `.docguard.json`, a BCP 47 tag matched by its primary subtag: `pt-BR` and `pt-PT` use the built-in Portuguese heading and label set, `es` and `es-MX` the Spanish one; any other valid tag (`de`, `fr`) is accepted and has no set. (2) `docs.labelAliases`, flat and keyed by label id, each value a list of strings: your own wording, added to the built-in set and never replacing it. (3) The marker `<!-- docguard:heading <id> -->` on the next non-blank line under any heading, outside a code fence and a larger comment: it works in every language and with no `docs.language`. (4) Matching folds case and accents (`Visao geral` matches `Visão geral`), drops a leading section number and, for every language, compares headings from NFC, so a composed and a decomposed accent are the same heading. (5) The id list, the marker, the sets and how to extend them are in the new page `docs/languages.md` (its id table is generated from the registry) and in `docguard explain`.
+  - **Labels read by id.** Canonical document headings (`STR003`, and `STR007` for a canonical label), `ENV001` and `ENV002`, the Test-Spec source-to-test map, README sections (`DCV005`), the changelog's unreleased section (`CHG001` and the Score's changelog check), decision-record status and supersession words (`DEC001` to `DEC005`, and `DEC006` for a record whose status is a terminal word), the lifecycle `Status` label and retired words (`DLC001`, which also ends `SPK013` and `SPK014` for such a spec), the Spec Kit section names and `Phase` (`SPK003` to `SPK005`, a bugfix spec included), a translated template row such as `O sistema DEVE [capacidade]` (`TRC004` and the Traceability and Requirement-Anchors counts), and the Score's section checks. English results do not change; a section marked `n/a` keeps its meaning.
+  - **Findings removed (only for a project that sets `docs.language`, or writes the marker; `docs.labelAliases` counts only together with `docs.language`).** `STR003`, `STR007`, `ENV001`, `ENV002`, `DCV005`, `CHG001`, `DEC001`, `SPK003`, `SPK004` and `SPK005` no longer fire on a required label written with an alias, an alias of yours or the marker; the Test-Spec `empty` verdict with cause `needs-declaration` (strict exit 4) ends for a project whose map heading is read (`## Mapa de fontes para testes`, `## Mapa de código a pruebas` or a marked heading), and because the table is then read its rows can raise `TSP001` to `TSP004` as under the English heading. The Spec Kit templates and the `FR-`, `NFR-`, `REQ-` and `SC-` id prefixes are untouched.
+  - **Findings added.** `STR009` (validator `docSections`, warn, not gating): a marker that cannot work (an unknown id, a second heading with the same id, a heading that is the English label of another id so the marker wins, a marker not on the line under a heading). It fires only for a document that carries a marker. A remaining `STR003`, `STR007`, `DCV005`, `ENV001` or `ENV002` under a configured language names the accepted headings and the marker in its message. No other code is added; the help of `STR003`, `CHG001`, `DEC001`, `SPK003` to `SPK005`, `DCV005` and `STR009` (so `explain` and `docs/reference/findings.md`) states each id, its marker, its English label and its `pt` and `es` aliases.
+  - **A language with no built-in set is never blocked and never passed silently.** A required label that no form satisfies yields no missing-section finding; the validator lists the document in `unexaminedDocuments` with the new empty cause `language-not-supported`, strict reports it under `strict.couldNotRead` with the language, the reason and the fix, it never changes the exit code and is never labeled "ownership is not established", and the guard text prints one line per validator. Adding a marker or a `docs.labelAliases` entry removes it. Test-Spec reports a map it cannot find in such a language this way too, not as a blocking `needs-declaration`.
+  - **Skipped metrics, with the reason.** For a document whose language is not English, Doc-Quality skips and reports as skipped (reason `language-not-supported`, in `skippedMetrics`) instead of scoring: `DQ001` (passive voice), `DQ004` and `DQ005` (Flesch), and `DQ002`, `DQ003`, `DQ007` and `DQ008` (pronouns, compound sentences, negation, conditional); a skip is not counted in `passed`, `total` or the Score. `DQ006` (sentence length) still runs with a Unicode-aware tokenizer (`não` is one word) where words are separated by spaces, and is skipped for `zh`, `ja`, `th`, `lo`, `km` and `my`. `DDF001` (Docs-Diff's tech stack), `MET001` to `MET004` (Metrics-Consistency) and the semantic claims behind guard's claim count and the Score's `unverifiedClaims` are not produced for such a document either, because their rules read English prose. **The Portuguese and Spanish closed-class word lists (`DQ002`, `DQ003`, `DQ007`, `DQ008`) stay skipped until a native speaker has reviewed them (task T033, not done): no Portuguese or Spanish word list ships in this release, and enabling the review will turn those four metrics on for `pt` and `es` only.** A document's own language comes from `docs.language` and, when that is set, from its name (`<name>.<lang>.md`, `i18n/<lang>/`, `locales/<lang>/`), never from its text and never for `AGENTS.md` and the other agent-instruction files.
+  - **Writers.** `init` (and the wizard behind `setup`), `generate`, `generate --plan --write` and `generate --spec` write the marker under each required heading they create and, with `docs.language` `pt` or `es`, the first alias of the set (`## Stack tecnológica`, `## Stack tecnológico`); any other language keeps the English heading and the marker. A new `CHANGELOG.md` starts with `## [Não lançado]` or `## [Sin publicar]` plus its marker; `fix --write` for `CHG001` inserts the same; the English `## [Unreleased]` gets no marker. `generate --plan --write` puts a block under the heading that already holds the section, in any accepted form, and never writes an English heading into a translated document. No existing document is rewritten. `isUneditedScaffold` recognizes a translated, still-empty scaffold by the marker's id (`STR006`), and `isDocguardAuthored` compares with exactly what `init` writes, so a hand-translated copy keeps its backup.
+  - **English output.** With no `docs.language` every result is byte-identical; `init`, `generate`, `generate --plan --write` and `generate --spec` write the same files plus one marker line under each required heading and the Test-Spec map (recommended headings such as Layer Boundaries are neither relabeled nor marked, because some readers still match their English text). A differential run of the previous commit and this one over DocGuard and eleven other repositories, one run at a time, found identical findings, status, exit codes and JSON; the NFC comparison of headings is enabled for English on that evidence.
+  - **Also fixed.** A `docguard:section` comment without `id=` (a reasoned N/A marker, a bare id) no longer opens a bounded block, so a bounded write to that document is no longer refused with `nested-or-unclosed`; an id-less open that has a close is now `unmatched-close` instead of `missing-id`, still blocking writes. The keys and the marker load on v0.48.0 without error (measured).
+  - **Reviewed by a native speaker (2026-11-17).** The Portuguese and Spanish label sets were reviewed by the maintainer, a native Portuguese speaker, and approved as proposed. Three Portuguese headings that `init` and `generate` write changed to the forms Brazilian teams use, and the old forms stay accepted: `Pilha tecnológica` is now `Stack tecnológica`, `Mapa de fontes para testes` is now `Mapa de código para testes`, and `Fronteiras de segurança` is now `Limites de segurança`. Accepted variants were added (29 Portuguese, 21 Spanish, plus the new Portuguese first alias `Limites de segurança`, for example `Stack tecnológico`, `Critérios de aceitação`, `Tipos de teste`, `Substituída por`, `Prerrequisitos`), and `External Dependencies` and `Revision History` now have translations. A Spec Kit heading that ends in a requirement marker, such as `## Requisitos funcionais *(obrigatório)*`, matched nothing and now matches: one trailing `(mandatory)`, `(optional)`, `(obrigatório)`, `(opcional)` or `(obligatorio)` marker, with or without `*` or `_` around it, is ignored (any other parenthetical, such as `(versão 2)`, still counts). The Portuguese and Spanish READMEs no longer show `Feito quando` and `Em desenvolvimento` (a team's own wording from the bug report, not built-in translations) as the `docs.labelAliases` example. The Portuguese and Spanish word lists for the text-quality metrics (T033) are still open.
+  - **Tested.** Three committed projects, `tests/fixtures/languages/{pt-BR,es,de}/`, reproduce each row of the reporter's table: on v0.48.0 each raises the label findings and a blocking Test-Spec, on this version none of them, with the skipped metrics and the `language-not-supported` entries reported. `specs/104-document-languages/r1-coverage.md` records, row by row, the test that was red before the change or the decision that leaves a row unchanged.
+- **A closed spec whose evidence changed is reported (new `SPR011`, a warning), and one command closes every such spec again (spec 103, `docguard.completion-upkeep`).** This change ADDS a warning, which a strict gate fails on, and one command; no existing finding changes.
+  - **`SPR011`** (validator `specRegistry`, warn, not inline-suppressible): a `verified` or `released` spec whose latest outcome records evidence blobs, and whose implementation or test file is different at `HEAD` or gone. SPR008 cannot see this on a pull request's merge ref, because the commit that landed the record is the main branch's squash commit, whose files match; it showed only for a developer who merged main into a branch. The spec's canonical documents are not compared byte for byte, nor is a hub file that four or more closed specs list as evidence (guard JSON lists them under `files.completionHubs`), a record written before blobs existed is not judged, and only `HEAD`'s tree is read (one `git cat-file --batch-check`), so a shallow clone works. Replaying 30 squash commits on this repository, the median commit would need 2 specs closed again (10 among the 20 commits that change any evidence; mean 9.9 without canonical documents, 27.4 with them), which is why canonical documents are left out. Over the 20 commits that change evidence the median is 10; with hubs (26 of 393 files) left out it is 3 (mean 6.5 over 30, max 80). `complete --id` and `--stale` take uncommitted edits of the spec's evidence files and record their working-tree blobs, so the edit and the re-close are one commit and a gate that fails on warnings passes at every commit. Nothing is flagged on the tip of main.
+  - **`docguard specs complete --stale --reason <text> [--write]`** closes every spec SPR011 flags, each as a maintenance completion that keeps its canonical documents and persistence, in one transaction: one guard run, one registry projection and one reconciliation per distinct base for the whole batch (about one second per further spec on this repository), a tick of the last task of a spec in the batch is accepted, and nothing written, with every blocker listed by spec, when one spec is blocked. The finding's message names the command.
+  - Issue 684, the first use of the one-commit flow: `complete` accepts uncommitted edits that add the completing spec's own `@implements` and `@req` tags and change nothing else, not a blank line or a comment marker (the recorded blobs are the working-tree content), so tagging and closing land in one commit; `complete --write` prints the registry fields, the outcome line and the number of blobs it wrote, and moves the spec's `**Status**:` header from a draft value (`Draft`, `In Progress`, `Planned`) to `Active` and never rewrites a completed-like one; SPC006 names the newest commit that touched an unresolved file; an unknown `--id` lists the closest recorded IDs; SPC004's help and `AGENTS.md` describe the `describes()` and `recorded()` pattern for requirements with no code target. A branch that merged main can run `complete` without `--since`, with or without `--stale` (this amends spec 101 FR-007): the commit that carries the reviewed files is found through the merge's second parent. Not changed: the wide-range slowness (the guard run, about 25 s here, dominates; the reconciliation of 150 commits adds under 3 s), which the budget work in guard owns.
+
+- **One rule for copied files: template and fixture instruction copies leave the
+  agent-instruction role and the chain budget, `PSR006` names a copy that shares
+  a governing file's name, and `fileKinds.own` is the override (specs 099 and
+  100, Stage 1).** This change both REMOVES and ADDS findings.
+  - **Removed.** A nested `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` or other
+    instruction file below a template directory
+    (`templates/<app>/files/AGENTS.md`, a form a scaffolder writes into other
+    repositories) was reviewed as this repository's own instructions, so it
+    could get FRS001, FRS002, FRS003, FRS006, FRS007 and FRS009 (adding a root
+    package script made FRS007 say the template never mentions it, which no
+    commit could clear under a gate that refuses every commit while it stands),
+    PSR001 to PSR005, a strict `unexamined` entry and an excerpt-staleness
+    mark. It is now out of the role, so those findings on it are gone. `STR004`
+    also no longer counts such a copy, or a copy below a fixture or example
+    directory, toward a chain's byte budget (D1 of spec 100); a governing nested
+    file, `templates/AGENTS.md` and `tests/AGENTS.md` included, is still counted.
+  - **Added.** `PSR006` (warning): a template, test, fixture or example copy
+    named like one of the project's instruction files (`AGENTS.md`,
+    `AGENTS.override.md`, `CLAUDE.md`, `GEMINI.md`,
+    `.github/copilot-instructions.md`, a `requiredFiles.agentFile`) while a file
+    that governs the project has the same name: an agent searching the
+    repository may read the copy first. Rename it (`AGENTS.md.template`) or list
+    a fixture that needs the name in `.docguardignore`. Template copies are high
+    confidence, fixture and example copies low. A file that governs its own
+    folder (`packages/api/AGENTS.md`, `templates/AGENTS.md`) is never reported.
+    This ADDS a warning under strict for a project that keeps such a copy.
+  - **How files are classified.** The new module `cli/shared-file-kind.mjs`
+    answers from a closed list of kinds (`own`, `template`, `fixture`, `test`,
+    `vendored`, `generated`, `backup`, `nested-checkout`); what it does not
+    recognize is `own`. Directory names match as whole path segments in any case
+    (`Examples/` and `Fixtures/` now leave the role like `examples/` and
+    `fixtures/`), only before the first dot-directory, never for a package
+    segment. The template names are `templates`, `template`, `_templates`,
+    `__templates__`, `scaffold(s)`, `boilerplate(s)`, `starter-kit(s)` and
+    `skeleton(s)`. Test directories (`test`, `tests`, `__tests__`, `spec(s)`) are
+    their own kind, `test`, so the project's tests are never reported as
+    fixtures; a Spec Kit `specs/012-feature/` is `own`. `corpus` and `golden`
+    mark copies for instruction files only, because a product package can carry
+    either name (`nltk.corpus`): detection and Security never skip them.
+  - **Capitalized directory names now count for detection (Security gating).**
+    `isNonProductPath` is case-insensitive, so a secret-shaped literal under
+    `Examples/`, `Fixtures/`, `Tests/` or `__Mocks__/` is recorded with context
+    `test-path` instead of `product` on `SEC001`, `SEC002`, `SEC003` and
+    `SEC004`, and a `test-path` finding never gates under strict. That REMOVES
+    gating from findings in such directories (the findings are still reported).
+    Lowercase directories, `corpus/` and `golden/` are unchanged. Route
+    detection likewise stops reading a capitalized `Examples/` directory, as it
+    already skipped `examples/`. None of the ten other repositories checked
+    changed.
+  - **`fileKinds.own`** (glob patterns in `.docguard.json`) keeps a file the
+    project's own wherever it sits, for example a real package named `examples`;
+    `.docguardignore` and `ignore` still win. It replaces
+    `agentInstructions.governing`, which was never released.
+  - **Nothing is dropped silently.** `guard --format json` carries `files.kinds`
+    (a count per kind and up to 20 paths per kind of instruction files left out
+    as copies), and the text output prints one line when any were left out. A
+    test fails when a file under `cli/` keeps its own directory-name ignore set
+    or walks the tree without the shared classifier, with an allowlist of the 27
+    files Stage 2 migrates.
+  - The benchmark corpus gains a PSR006 pair and an STR004 pair (the control
+    fails on the code before this change), so both codes now carry measured
+    evidence.
+
+### Changed
+
+- **`specs complete` costs less over a wide range, with the same verdict, blockers and classification (issue 684 item 4, spec 103 FR-019).** The feature history resolves the introducing commits' parents in one git process instead of one per spec, the reconciliation finds the specs a changed file names by prefix before it scans identities (substring semantics unchanged), a deleted file's directories are judged against one `git ls-files`, and the `--since` narrowing check asks whether the recorded range can be read without classifying it. On this repository a dry run over 150 or 300 commits went from about 15 s to about 10 s (median); the guard run it needs is still paid once and is not cached. The dry-run output of 14 specs at 3 ranges is byte-identical.
+- **Mirrors are checked once and drift is reported (spec 100, Stage 3, `docguard.file-kinds`).** The same file kept for several agent harnesses (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`; a skill or command at the same relative path under `.agent/`, `.agents/`, `.claude/`, `.codex/`, `.gemini/`, `.github/` or `.specify/extensions/<ext>/`) is one subject. A file with the same name in another folder is never a mirror.
+  - **Removed (duplicates collapse into one).** A finding that any validator raised on each of several identical copies (same bytes) is now one finding on the first path (`AGENTS.md`, then `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`; for skills the lexically first path) and lists every path in `mirrors` (JSON) and an `also in:` line (text). Seen: `PSR002` (one defect repeated in `AGENTS.md`, `CLAUDE.md` and the Copilot file gave three findings, now one) and `FRS002` (one skill held at two roots gave two, now one); every other code that reads an instruction file or a skill collapses the same way when its copies raise the same message. Findings that still differ (a different commit count) all stay. The finding that stays is the one the validator wrote on that path, so a baseline entry for it still matches; the removed copies show as "no longer occur". What each harness loads, `STR004` and `PSR003` are unchanged. `location` stays a string: the paths are the sibling field `mirrors`.
+  - **Added.** `PSR007` (validator `pathScopedRules`, warn, not gating): a skill or command exists at the same relative path under two agent roots and the copies differ. It names both paths, how many lines differ and which was committed more recently (or says it cannot tell), and says, per copy, whether a DocGuard command refreshes it (`docguard upgrade --apply --schema-only`, only in the folder DocGuard writes for the project) or which installer does. Two Spec Kit installs for different harnesses, and copies of one generated file that differ only in the harness its header names, differ by design and are not reported. `PSR008` (same validator, warn, not gating): two root instruction files that share at least 80% of their non-blank lines but are not identical (one says `npm`, the other `yarn`). A pointer file, a symlink and a file `docguard agents --sync` wrote are not compared. Guard JSON adds `files.mirrors` (groups, identical sets, renderings, drift list).
+  - **Also.** `GEMINI.md` is read for dead pointers and `@` imports (`PSR002`) like the other instruction files, so a `GEMINI.md` with a dead pointer is now reported; it gets no scope or budget. On twenty repositories and this one the only differences were 42 new `PSR007` (stale copies of an installed skill beside a newer one, or one tool's skill at two versions) and one `FRS002` collapsed into its twin. **This release ADDS warnings.** `PSR007` is new: on 21 real repositories it found 42, almost all stale DocGuard-installed skills sitting beside a newer copy (39 of 42; the other 3 are one tool's skill at two versions). A project that gates on warnings (strict, or a fail-on-warning CI step) can go from exit 0 to exit 2 on upgrade; one of the 21 did. Fix: run `docguard upgrade --apply --schema-only` in the project. It rewrites DocGuard's skills in the one folder DocGuard writes for the detected agent (for example `.claude/skills`), which clears the finding when the stale copy is there. DocGuard writes no other folder, so a stale copy elsewhere (for example `.agents/skills` written by another installer) is cleared by copying the newer file over it, deleting it, or reinstalling with the tool that wrote it (a Spec Kit extension or integration, or the generator named in the message); each `PSR007` message says which case applies to each copy. A copy that is meant to differ goes in `.docguardignore`. SARIF carries the other mirror paths as `relatedLocations` and JUnit in the failure text.
+- **The benchmark test suites run the corpus once and leave headroom under the runtime ceiling (spec 007, T029).** `benchmark runner` took 93 to 98 seconds and `benchmark run provenance` 77 to 87 seconds at reference speed because each test ran the whole corpus again, so the next benchmark case failed the 100-second ceiling. The runner suite now computes one real run of the whole corpus that every verdict assertion reads, and the determinism, retained-root, comparison and `--acknowledge-file` checks run a few real cases of the same corpus. Nothing in `benchmarks/` changed, the ceiling is unchanged, and no test was skipped or moved; the Go TODO verdict test is now nested in the runner suite.
+- **Every validator and command asks the one file-kind rule; copies of files no longer stand in for this project's own or hide them (spec 100, Stage 2, `docguard.file-kinds`).** The 27 private directory-name lists and unclassified walks that Stage 1 left on an allowlist now ask `fileKind` (or the shared walker, which asks it); the registry test's allowlist is empty and keeps one reasoned exemption, Security, which reads every kind. This change REMOVES findings on copies and ADDS one finding code.
+  - **Removed or changed (a file that is a copy, or build output, no longer counts).**
+    - `REF001` (D2): a template, fixture, vendored or generated copy that still defines a removed function no longer hides a stale reference. Where a document names a symbol that now exists only in such a copy, `REF001` is now reported.
+    - `STR001` and `STR003` (D3): `docs-canonical/archive/SECURITY.md` (or a backup-named copy) no longer stands in for a missing role document. `STR001` says it is missing and `STR003` no longer checks the archive copy's sections.
+    - `XRF001` and the document-reading findings (D6): a backup-named document (`ARCHITECTURE copy.md`, `*.md.bak`, `-old.md`, `(1).md`) or a document below an archive folder of a documentation directory is read as no document: not a canonical document, not reviewed by Freshness (`FRS*`), not read for cross-references, not listed by `docguard llms` (D9), not read as evidence.
+    - `TDO001`, `TDO002`, `TDO003` (D6, D8): TODO tracking skips template, fixture and nested-checkout paths and uses the shared build-output set, so `out/`, `target/` and `obj/` are skipped.
+    - `ARC*`, `DCV*`, `DSY*`, `TRC*`, `TSP*`, `DFT*`, `MET*`, `RTE*`, `SCH*` and the other findings that read the tree: a nested checkout (a directory below the root with its own `.git`) is never walked, and the walkers that kept a private list now use the shared build-output set (`out/`, `target/`, `obj/`, `_build` and the others). Walkers that skipped `templates` now skip the `template` kind (`scaffold`, `boilerplate`, `starter-kit`, `skeleton`, in any case).
+    - The canonical-layout detection and the role hint (D4) never propose a document under a template, fixture, test, vendored, generated, backup or nested-checkout path, so the `docs.roles` advice no longer names `examples/x/docs/ARCHITECTURE.md`.
+  - **Added.** `STR008` (validator `structure`, warn, not gating): a document named like a backup (`ARCHITECTURE.md.bak`, `SECURITY copy.md`, `API (1).md`, `DATA-old.md`) inside a documentation directory (`docs`, `docs-canonical`, `docs-implementation`, `documentation`, `doc`). A document under an `archive/` folder leaves the document role and is listed under `files.kinds.excluded.backup`, without a warning. `docguard explain STR008` says how to fix it.
+  - **Unchanged on purpose.** Security still reports secrets in copies and in nested checkouts. A project's own tests, and ADR numbering over archived records, are still read. `docs-canonical/X.md` beside `docs-implementation/X.md`, per-package READMEs and CHANGELOGs stay the project's own. `fileKinds.own` rescues a path everywhere.
+  - **Also.** `isGeneratedPath`'s file-name rules (`*.min.js`, `*.bundle.js`, `*-generated.*`, `*.d.ts`) are the `generated` kind by name. `walkFiles` takes `skipKinds`, `config`, `root` and `nestedCheckouts`. The registry test now reads each function (a file that asks the classifier somewhere does not cover a walk elsewhere in it).
+
+- **Specs 093, 094 and 095 are verified** (`docguard.configured-canonical-paths`,
+  `docguard.agent-instruction-role`, `docguard.recorded-document-reviews`),
+  closed with `specs complete` in the one-commit flow of spec 101. Guard no
+  longer reports DLC002 for them. No finding code or exit code changes.
+- **Specs: one commit closes a spec, and the completion record survives a squash merge
+  or a rebase (`specs/101-completion-one-commit`).** This change REMOVES `SPR008` findings
+  and `DLC002` findings and ADDS `SPR010`. Before, `specs complete` refused to run while the
+  spec's last task tick was uncommitted (SPC001), so the tick was committed first and that
+  commit raised `DLC002`; `canonicalDocs` and `persistenceModel` were hand edits of
+  `.docguard-specs.json`; and the recorded commit id was not an ancestor of `HEAD` after a
+  squash or a rebase, so `SPR008` fired until a second "reanchor" commit landed. Now:
+
+  ```
+  # tick the last task, then
+  docguard specs --write
+  docguard specs complete --id <spec-id> --since <ref> --canonical-doc <path> \
+    --persistence living --reason "<what was reviewed>" --write
+  git add -A && git commit
+  ```
+
+  `specs approve` takes the same repeatable `--canonical-doc <path>` (each must exist; stored
+  sorted and deduplicated, replacing the list) and `--persistence living|flow_forward|flow_back`.
+  Ticking boxes in the completing spec's own `tasks.md` no longer blocks `complete` (any other
+  change to it, and any change to another spec's, still does), so the tick, the record and the
+  outcome land in one commit that passes `guard`. Each new outcome also records the git blob of
+  every evidence file, as a `Blobs:` segment of its line in the spec's outcome block (not in
+  the registry, whose closed key set a 0.48.0 reader enforces). `SPR008` no longer fires for a
+  recorded revision that is not on the history when the commit that landed the record has those
+  blobs; it fires when the evidence changed between review and landing, and its message names
+  the files that differ. The next `complete` takes that landing commit as its diff base, so it
+  needs `--since` only when no commit carries the evidence. Records written before this change
+  behave as before, and `specs reanchor` still repairs them (and adds the blobs).
+  **Findings that can appear:** `SPR010` (warn): a current spec whose delivery is `verified` or
+  `released` and whose registry entry records no outcome, which `specs approve` cannot set and
+  `specs complete` never leaves empty, so it was set by hand. Measured on this repository
+  and ten other repositories with a registry: 0 specs flagged (only this repository has any
+  verified spec, 87 of them, all with outcomes). `specs --check` lists them too
+  (`unrecordedCompletions` in `--format json`).
+
+### Fixed
+
+- **`backtickRefs` returns output linear in its input, and the fuzz harness reports an oversized result instead of crashing (issue 693, spec 088).** Each reference carried its whole line, so one line of k backticked tokens produced k copies of it: `--seed 7 --cases 3000` at an earlier commit crashed with `RangeError: Invalid string length` serializing a 3,795-reference result for a 318 KB document, and 40 KB on one line serialized to 320 MB. `text` is now the first 200 characters of the line; its only consumer, `MEM001`, already shows 120. No finding code changes: `MEM001` and `MEM002` report the same tokens, lines and messages. The harness now fails a result it cannot serialize as `oversized`, and a model of the shrunk input is a permanent fixture. The fuzz test's 5-second bound (spec 088 SC-003) is now measured at reference speed, like the suite runtime budget: it failed on slow runners, including the Monday release's verify step, and a test with an injected 2x slowdown proves it still fails when it should.
+- **`guard` no longer asks git once per spec, so the CI budget job fits its 6-minute bound again (spec 031 SC-002, amended).** SPK010 ran three git processes per spec (one walking history), SPR008 two per recorded revision and the registry checks three per spec path, so a guard run cost specs x history: 6 s at 31 specs, 22 s at 93, and the budget job (12 guard runs) went from about 80 s to about 370 s and was cancelled at its bound. Each answer is now read once per scan (two `git log` calls, one index listing and two diffs, one `cat-file` and one `rev-list` for the recorded revisions); a guard run on this repository takes about 6 s locally (on the CI runner the budget job's head guard fell from 23 s to 16 s), the local A/B about 135 s, and the findings are identical. The reads are bounded by what the specs and the registry name, not by the repository: history older than the oldest spec's introducing commit is never listed, the registry checks are limited to the registry's own paths, and the recorded-revision check lists only the history a squash merge discarded. `tests/guard-git-cost.test.mjs` pins the equivalence with the per-spec answers (merge commits included) and the git process count.
+- **The anchor lock merges cleanly: two lines for one link, left by a union
+  merge or rebase, are resolved instead of refused (spec 102,
+  `docguard.anchor-lock-merge`).** This change REMOVES findings and moves one.
+  - **Removed.** `ANC009` ("conflicting entries for one link") is no longer
+    reported, and no longer fails a gate. DocGuard keeps the line whose recorded
+    fingerprints match the code and the requirement as they are now and ignores
+    the others; if several match, the newest `date` stands, then the last line.
+    The code stays registered, so `findingSeverity` entries and `explain ANC009`
+    keep working.
+  - **Moved.** When no line matches (both branches reviewed the link, then the
+    merge produced code neither saw), the link is reported as `ANC001` or
+    `ANC002` with its `docguard anchors accept` command, where `ANC009` alone
+    used to appear. That is a link that does need a review.
+  - **Fixed.** `anchors accept` and `anchors disposition` dropped every
+    conflicted key they did not rewrite, so a reviewed link became `ANC004`
+    (info). Every writer now leaves one line per link, in order.
+  - **Added.** `docguard anchors merge --check` (exit 2 when the lock is not one
+    line per link) and `--write` (normalize it, list each link that still needs
+    review with its `anchors accept --file …` command). It also resolves git
+    conflict markers, so a project that dropped `merge=union` repairs a
+    conflicted lock in one command: `docguard anchors merge --write`. Guard
+    reports a lock with markers as `ANC005` and names that command.
+  - The lock format is unchanged; 0.48.0 reads what this version writes.
+
+- **Tests: a fixture commit no longer starts git background maintenance.** `FIXTURE_GIT`
+  now sets `gc.auto=0` and `maintenance.auto=false`, as CI already does globally, so a
+  detached run cannot hold `.git/objects/maintenance.lock` while a test snapshots a fixture
+  (the "writes nothing" tests of spec 097 failed intermittently on machines without that
+  setting).
+- **Security: the word `example` no longer hides a secret-shaped value just by
+  appearing in it.** This change ADDS findings. Before, any value containing
+  `example` anywhere (any case) was dropped silently, so
+  `"k8Jd93kfLQ0exampleZp2Wm7xR41abc"` produced no `SEC002` while the same value
+  without the word did. Now `example` exempts a value only as a whole segment
+  (split on separators and camelCase boundaries) or at the start of the value,
+  the rule already used for `placeholder`, `synthetic`, `dummy` and `changeme`.
+  `EXAMPLE_API_KEY`, `my-example-token` and `exampleSecret123` stay exempt; the
+  exact AWS documentation credentials keep their own exact-match exceptions:
+  the access key `AKIAIOSFODNN7EXAMPLE` and the secret access keys
+  `wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY` and
+  `je7MtGbClwBF/2Zp9Utk/h3yCo8nvbEXAMPLEKEY`. Known consequence: a word buried
+  in an unbroken run, such as `"myexamplepassword1"`, is now reported (`SEC001`).
+  Findings that can appear: `SEC002` (and `SEC001`, `SEC003`, `SEC004` for
+  values of those kinds). Baselines and `docguard:ignore` pragmas cover a value
+  you have reviewed (#655).
+- **The test suite, benchmarks and tools no longer leave temporary directories
+  behind** (#662). Every fixture directory comes from one helper that removes it
+  when the test, the file or the process ends, including on failure, Ctrl-C and
+  SIGTERM, and `npm run test:temp-leaks` proves a full run leaves none.
+
+### Budgets
+
+Budget-Exempt: bytes:llms-full.txt — +42 KB (14.5%) is this release's new documentation: docs/languages.md and the language sections (spec 104, including the reviewed Portuguese and Spanish label tables), the file-kind rule (spec 100), one-commit completion and stale re-close (specs 101, 103) and the anchor-lock merge (spec 102), bundled for agents
+
+### Commits
+
+- fix(docs): Portuguese and Spanish labels reviewed by a native speaker; Spec Kit (obrigatório) headings match (spec 104) (#701)
+- test(docs): fixture projects per language, final English A/B and NFC headings (spec 104 stage 5) (#699)
+- feat(docs): init and generate write language-ready documents; explain names ids and aliases (spec 104 stage 4) (#698)
+- perf(specs): completion over a wide range (batched git reads, indexed mentions) (#697)
+- feat(docs): text metrics skip what they cannot read; language-not-supported in strict (spec 104 stage 3) (#696)
+- fix(aidlc): backtickRefs output stays linear in its input (#693) (#695)
+- feat(docs): changelog, decision records and Spec Kit sections in pt-BR and es (spec 104 stage 2) (#694)
+- feat(docs): required sections in any language; pt-BR and es heading sets (spec 104 stage 1) (#692)
+- fix(sections): a section marker without id= opens no bounded block (spec 104 stage 0) (#691)
+- spec(104): documents in any language (issue 644) (#690)
+- feat(files): mirrors are checked once and drift is reported (spec 100 stage 3) (#687)
+- feat(specs): warn when a closed spec's evidence changes; one command re-closes them (spec 103) (#688)
+- perf(tests): the benchmark suites run the corpus once and leave headroom under the runtime ceiling (#689)
+- perf(guard): ask git once per scan, not per spec; the budget job fits its bound again (#686)
+- feat(files): every validator uses the shared file-kind rule; copies never stand in for or hide this project's files (spec 100 stage 2) (#685)
+- spec(093-095): complete with the one-commit flow (#683)
+- feat(specs): close a spec in one commit; completion records survive squash and rebase (spec 101) (#682)
+- fix(anchors): the lock merges cleanly; duplicates from a union merge are resolved, not refused (spec 102) (#681)
+- feat(files): one rule for copied files; template and fixture instruction copies leave the role (specs 099, 100 stage 1) (#680)
+- spec(098): reanchor completion after squash merge (#679)
+- spec(098): complete test temporary directories (#678)
+- fix(security): "example" exempts a value only as a whole segment (#655) (#676)
+- fix(tests): temporary directories are removed after every run (#662) (#677)
+- chore: TestGuard 0.26.0, config file and plain probe commands (#673)
+
+## [0.48.0] - 2026-11-13
+
+### Breaking
+
+- **Strict is now the default enforcement mode.** A project with no
+  `enforcement` key in `.docguard.json` runs under strict: `docguard guard`
+  exits 4 (and `ci` blocks) when a validator that applies to the project
+  examined nothing for a reason the project can resolve, and prints an **Adopt**
+  block with each validator's cause and fix. A partial result, a layout DocGuard
+  does not read and a finding that is not gating stay reported and do not change
+  the exit code. If your build turned red after upgrading, in this order: apply
+  the fix under each item, record existing findings with
+  `docguard guard --update-baseline`, waive a validator that does not apply with
+  `<!-- docguard:validator <key> n/a — <reason> owner:<@handle> expires:<YYYY-MM-DD> -->`,
+  or set `"enforcement": "standard"` to keep the earlier exit codes. `docguard
+  upgrade` previews all of this for your project and writes nothing; the page
+  [Upgrading to Strict](docs/upgrading-to-strict.md) shows real output.
+  `docguard init` writes no `enforcement` key unless you pass
+  `--enforcement strict|standard` or answer the setup question with the
+  non-default, and it no longer writes `"architecture": false` or
+  `"security": false` into a new `.docguard.json`. Under strict a
+  `"validators": { "<key>": false }` entry does not switch a check off (most
+  were written by `init`, not chosen); guard names the entries it did not honor,
+  and a validator is switched off on purpose with a reasoned waiver or
+  `"enforcement": "standard"`. The Action,
+  the GitLab component and the GitHub template fail on exit 4
+  (`docguard.strict-by-default` FR-001, FR-017, FR-018, FR-022).
+- **Exit codes:** a project that exited 0 or 2 on 0.47.0 can exit 4 on this
+  release without changing a file, because the default mode changed. The two
+  cases the release comparison shows: a repository with fewer than three
+  commits (a fresh `git init`) exits 4 because Freshness applies and has no
+  history to read, and the fix it prints is to commit the work. A shallow CI
+  checkout does not exit 4: guard reports Freshness under "could not read" with
+  the cause `history-unavailable` and the fix `fetch-depth: 0` on
+  `actions/checkout`, on every run, and the exit code is unchanged; a project with
+  documents and no test map, architecture section or other declaration a
+  validator needs exits 4 with the Adopt block. Exit 1 is unchanged: no finding
+  fails a build that did not on 0.47.0. `"enforcement": "standard"` restores the
+  0.47.0 exit codes.
+- **Security and Architecture run in every project.** They were off unless a
+  project turned them on, so their findings are new on upgrade, for example
+  SEC010 (no `.gitignore`) in a project that has none. Under strict their
+  errors are reported as warnings until a code's measured precision clears the
+  bar, so they do not change the exit code (FR-008, FR-009).
+
+### Added
+
+- **A release can declare a deliberate fixture correction to the benchmark.**
+  The release gate compares the benchmark with the baseline as released, so a
+  fixture corrected on purpose could never pass. A line
+  `Benchmark-Rebaselined: <case id> — <reason>` in the release's CHANGELOG
+  section now moves that case's evidence change into a `rebaselined` list.
+  A new false positive, false negative or abstention on the same case still
+  fails, and a line that names a case with no evidence change, or has no reason,
+  fails too. `benchmarks/run.mjs` takes `--acknowledge-file <path>` for it
+  (specs/087-release-trend-gate FR-006).
+- **Sections handed to an agent say when their document may be stale.**
+  `docguard_read_section`, `docguard_task_context` and `docguard agent --task`
+  mark a section with `possiblyStale` when its agent-instruction document has a
+  review that no longer covers the files it names (`suspect-review`) or a
+  current guard run found it due for review (`review-due`), and give
+  `stalenessBasis` so an unmarked section is not read as fresh. Nothing runs
+  guard (specs/097-strict-by-default T028b, from spec 096, which spec 097 absorbed).
+- **FRS002 ranked and capped in text.** Guard's text output shows the three
+  most stale FRS002 findings and one line for the rest; `--verbose` and JSON
+  keep every one, so exit codes, totals and baselines do not change (T028b).
+
+- **DocGuard's own repository runs strict.** Its `.docguard.json` sets
+  `"enforcement": "strict"`; in a full checkout no applicable validator is
+  empty, inconclusive or blocked, so guard still exits 2 (warnings only) and CI
+  needs no change. A test pins the key and the exit code (spec 097, FR-020).
+
+- **An enforcement mode, `strict` or `standard`, that a project can select
+  today.** `"enforcement": "strict"` (or `{ "mode": "strict", "asOf": "0.49" }`)
+  in `.docguard.json` makes guard exit 4 when a validator that applies to the
+  project examined nothing, and `docguard guard` prints an **Adopt** block with
+  the fix for each one, the baseline command, the waiver form and the key for
+  the lower mode. `--format json` carries `enforcement` and `strict`; SARIF and
+  JUnit render an unexamined validator as they render an `inconclusive` one;
+  `ci` blocks (`CI_STRICT_UNEXAMINED`). Only what a project can resolve blocks:
+  a validator that performed zero checks and has cause `needs-declaration` or
+  `needs-content`, or could not observe at all. A partial result (some routes
+  unreadable, an optional parser absent) and a layout DocGuard does not read are
+  listed after the Adopt block under "DocGuard could not read" and in
+  `strict.couldNotRead[]`, and leave the exit code alone. `docguard upgrade` reports, read-only,
+  what strict would change for the project. The default is unchanged in this
+  release: an absent key is `standard`, and the first line of the summary says
+  so (`docguard.strict-by-default` FR-001, FR-007, FR-014 to FR-016, FR-018;
+  stage A of specs/097-strict-by-default).
+- **A cause and a fix on an empty result.** API-Surface, Docs-Sync and
+  Surface-Sync now report whether they apply to the project, how many checks
+  they performed, and, when they examined nothing, a cause (`needs-declaration`,
+  `needs-content`, `layout-not-recognized` or `nothing-of-this-kind`) with the
+  text that makes them examine something. The contract is defined in
+  `cli/validator-coverage.mjs`; the other validators move onto it next, and
+  under strict a validator that is empty without a cause is listed as "cause
+  not yet classified" and never fails the run (FR-005, FR-006).
+- **Seventeen more validators report whether they apply, what they performed,
+  and why they are empty.** Structure, Doc-Sections, Drift, Changelog, Test-Spec,
+  Environment, Architecture, Freshness, Traceability, Docs-Diff, Metadata-Sync,
+  Docs-Coverage, Doc-Quality, TODO-Tracking, Schema-Sync, Spec-Kit and
+  Document-Lifecycle each decide from the project's files whether their kind of
+  check belongs to it (never because their own document or configuration is
+  missing), count the checks they genuinely made apart from the legacy `total`,
+  and on an empty result carry a cause and the exact file, key or command that
+  makes them examine something. Counts, badges, findings, levels and exit codes
+  under `standard` do not change; an Architecture run over a clean import graph
+  now counts the cycle check it made (`performed` 1, `total` unchanged)
+  (`docguard.strict-by-default` FR-004 to FR-006, group A of stage A).
+- **Group A answers to the Stage A proof.** Metadata-Sync does not apply to a
+  package marked `"private": true`, and in a monorepo whose root has no version
+  it reads the one published workspace package and names it (several published
+  packages, or none, is not a project version). Test-Spec reads the older
+  "Service-to-Test Map" heading at any level and every map section of a
+  document, not only the first. Test-Spec, Environment and Docs-Diff name a
+  `docs.roles` mapping, or a same-role document found elsewhere, before they
+  suggest creating the default file. Schema-Sync no longer asks a DynamoDB or
+  SQL project to write a model file it does not use, Architecture's partial
+  result says plainly which imports it did not follow, and an Architecture
+  `layers` entry that names a missing directory is `needs-declaration` (the
+  project's declaration) rather than `layout-not-recognized`. Findings, levels
+  and exit codes under `standard` do not change; reasons and fix texts do
+  (`docguard.strict-by-default` FR-007, T018b to T018d).
+- **Metadata-Sync asks for nothing to compare.** It applies only when the
+  manifest has a version and a document it reads states one (a URL with a
+  version, a `version:` line, `<package>@x.y.z`); where no document states a
+  version nothing can drift, so it is not applicable instead of asking the
+  project to write the version down. Docs-Diff offers the `docs.roles` mapping
+  for an architecture document kept elsewhere even when the test spec exists,
+  and Test-Spec names both accepted map headings in every fix text
+  (`docguard.strict-by-default` FR-006, T018f).
+- **Group A, third proof pass.** Metadata-Sync counts only a version stated for
+  this package (`<package>@x.y.z`, a URL that names the package, a `version:`
+  line that opens its line in a document that names the package); the
+  comparison and the applicability decision share that one selection, so
+  another tool's minimum version in a guide is neither compared nor counted.
+  Traceability's `performed` is the number of requirements it examined (`total`
+  is unchanged), a template row (`System MUST [capability]`) is no longer a
+  requirement and draws no TRC004, and a project that declares no requirement
+  is not applicable. The placeholder and requirement-ID definition moved to
+  `cli/shared-requirement-definition.mjs`, shared with Requirement-Anchors.
+  Docs-Diff, Test-Spec and Environment find an architecture, test or
+  environment document by a folder or file name that contains the role's word,
+  and otherwise give the exact `docs.roles` snippet with a placeholder path
+  (`docguard.strict-by-default` FR-006, T018g).
+- **The `docs.roles` mapping offer ranks its candidates.** A file whose own name
+  has the role's word ranks above one that only sits in a folder with that word;
+  within a folder match only an overview or index document (overview, index,
+  README, summary) is a candidate, and siblings are not listed. Nothing is cut
+  from the list before ranking. When the rule cannot tell which file is the
+  document it offers none by name, says which folder it looked in, and prints the
+  snippet with a placeholder path (`docguard.strict-by-default` FR-007, T018h).
+- **OWN008: an ownership entry with a placeholder purpose.** A `purpose` that is
+  blank or a `<placeholder>` is reported, so a drafted block applied unedited no
+  longer passes. An entry that omits `purpose` is unaffected (FR-004).
+- **The cause-and-fix contract reaches sixteen more validators.** Spec-Registry,
+  Doc-Dependency, Requirement-Anchors, Path-Scoped-Rules, Doc-Ownership, Evidence,
+  Cross-Reference, Generated-Staleness, Suppressions, Diff-Suspicion,
+  Reference-Existence, API-Doc-Smells, Decision-Records, AI-DLC, Canonical-Sync and
+  Metrics-Consistency each report how many checks they performed, whether the kind
+  of check belongs to the project (decided from the project's files, never from the
+  validator's own missing configuration) and, on an empty result, a cause and the
+  exact file, key or snippet that makes them examine something. Requirement-Anchors and
+  Doc-Dependency need a declaration no tool can infer and apply to a project that
+  has the specs or documents and the code, saying what a person must write;
+  Doc-Ownership and Evidence apply only once a map or manifest is declared. A
+  validator that could not observe its input (unreadable git) is `inconclusive`
+  and needs no cause. The drafted ownership block is never offered as a fix without
+  saying it must be edited
+  (`docguard.strict-by-default` FR-004 to FR-006, stage A).
+- **Recorded document reviews** (#628, spec 095). `docguard review --accept <doc> --reason "…"`
+  now records a whole-document review in `.docguard-doc-reviews.json`: the commit, the reason
+  and a fingerprint of every file the document references. A `docguard:last-reviewed` date says
+  when; this says what was checked.
+- **FRS006: agent instructions name a file that changed since their review.** For AGENTS.md,
+  CLAUDE.md, GEMINI.md, Copilot instructions and authored skills and rules: a referenced file at
+  least half of whose current lines were added since the review (and, with a recorded review,
+  whose fingerprint changed). The message names the line, the file, the share and
+  `+added/−deleted`. On TestGuard at f89ca46 it reports `AGENTS.md:35 src/probe/probe.mjs 74%
+  (+1066/−190)`. Canonical documents carry the same evidence on their FRS002.
+- **FRS007: surface added since the review that the document never mentions** (package scripts,
+  top-level directories). **FRS009**: a review date moved past a recorded review by a commit
+  that changed nothing else. **FRS010**: an unreadable reviews file fails the run.
+- **Guard says first when agents are served stale instructions**, in text (also with `--quiet`)
+  and as `staleInstructions[]` in JSON.
+- **`findingSeverity` accepts a document role**: `{ "FRS006": { "agent-instruction": "high" } }`
+  fails the build for agent instructions only. `freshness.referenceShare` sets the FRS006
+  threshold (default 0.5).
+
+- **One agent-instruction document role** (#628, spec 094). DocGuard decided which
+  files are agent instructions in twelve separate lists, and they disagreed: Freshness
+  read only `AGENTS.md` and `CLAUDE.md`, so a stale `GEMINI.md` or
+  `.github/copilot-instructions.md` was checked by nothing. One role now lists
+  them: the root files every session loads (`AGENTS.md`, `AGENTS.override.md`,
+  `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`, configured
+  `requiredFiles.agentFile`), plus tracked nested instruction files and harness
+  rules and skills outside test and fixture paths. Every agent-file reader uses it
+  (`docguard.agent-instruction-role` FR-001 to FR-003).
+- **PSR005: an installed instruction copy was edited.** A skill that a Spec Kit
+  integration installed, listed with its sha256 in
+  `.specify/integrations/<integration>.manifest.json`, no longer matches what was
+  installed. The next install overwrites the edit (FR-007).
+- **Vendored instruction files are counted and listed.** Guard's summary line says how
+  many instruction files were treated as vendored and not reviewed, and JSON lists each
+  with its reason in `coverage.vendoredInstructions[]`. A root file such as `AGENTS.md`
+  is never vendored by a header alone, only by an install record with a hash (FR-011).
+
+### Changed
+
+- **The compact guard response carries the result contract by exception.** The
+  MCP `docguard_guard` default and `guard --format json --compact` had grown by
+  27 KB on the fixture the budget measures once every validator reported
+  `performed`, `applies`, a cause and a fix. The compact form now drops
+  `performed`, `applies` and `applicability.before`, keeps `emptyCause` where a
+  validator examined nothing, keeps `howToConfigure` only where it applies and is
+  empty, states the sentence of every validator that has nothing to check once,
+  and refers to validators by key in `strict.unexamined`. The full form keeps
+  every field.
+- **Security reports how many files it scanned and why a run scanned none**
+  (spec 097, stage A). The result now carries `performed` (files scanned),
+  `applies` (a project applies when it has a source or configuration file with a
+  scanned extension) and its evidence. When `securityIgnore`, `ignore` or
+  `.docguardignore` excludes every candidate, the SEC011 suggestion names the
+  setting. No finding, level, count or exit code changes under `standard`.
+- **Pointer files are reviewed through their target.** A `CLAUDE.md` that only says
+  "Follow `AGENTS.md`", or a one-line `@AGENTS.md`, no longer gets its own FRS
+  finding; Freshness records that it is reviewed through its target. Installed
+  Spec Kit and DocGuard skill copies are no longer reviewed for staleness, because
+  they are owned upstream (FR-004 to FR-006). Projects with authored skills, rules,
+  Copilot instructions, nested `AGENTS.md` or a `GEMINI.md` now see FRS findings
+  for them.
+- **A validator that performed no check is `empty`, never `pass`.** The verdict
+  now requires at least one performed check. Requirement-Anchors enabled with
+  zero anchors, and Doc-Ownership with a block that lists no entry, are `empty`
+  where they were `pass`. No exit code changes under `standard`: `empty` does not
+  affect one, except for a validator named in `requiredChecks`, which already
+  held the gate on `empty` (FR-004).
+
+- **Security classifies where a literal sits and drops provably synthetic values**
+  (spec 097 FR-010, stage A). Two changes. (1) Every SEC001–SEC004 finding now
+  carries `context: "product"` or `"test-path"` (`--format json`, SARIF
+  `properties.context`, and the JUnit body). `test-path` is a test, fixture,
+  example or mock path. The level does not change: a real secret pasted into a
+  test file is still a leaked secret, and the message text is unchanged so
+  baseline fingerprints do not move. `isGatingEligible(finding)` is false for
+  `test-path`, so a later release can never make such a finding fail a build
+  under strict. (2) A SEC001–SEC004 value that is synthetic by its own text
+  (`placeholder`, `synthetic`, `not-a-real`, `notreal`, `dummy`, `changeme`,
+  `change-me`, or one repeated character) is no longer reported, in every mode,
+  alongside the existing `EXAMPLE` and `password123` exemptions. The word must
+  be a whole segment or open the value; one buried in a high-entropy run does not
+  count. `xxx` and `your-` values are still reported. Provider-signature keys
+  (AWS, `sk-`) are unaffected.
+- **The vendored claimspec schemas are re-pinned to TestGuard v0.22.1**
+  (`9cdac55`), the release that ships `inputs.dependencyHashes`,
+  `inputs.dependencyClosure` and `run.claimsSource`. The adapter's field names
+  match the released schema. The `ignore` schema no longer lists the
+  `fingerprint` kind, which DocGuard never exported (#619;
+  `docguard.configured-canonical-paths` FR-006).
+
+
+- **The READMEs say which labels must stay in English** (#644). A team
+  writing its documentation in another language can now read, in `README.md`,
+  `README.pt-BR.md` and `README.es.md`, what works today (prose and requirement
+  ids in any language) and which labels are matched in English only: the
+  required canonical headings, the Spec Kit section names, `[Unreleased]`, the
+  decision-record status words, and that the text-quality numbers assume
+  English. Documentation only; support for other languages stays open in #644.
+
+### Fixed
+
+- **A shallow checkout no longer fails the build under strict.**
+  `actions/checkout` fetches one commit, which hides the git history Freshness
+  reads; that is a property of the checkout, not of the project's documents. A
+  validator, or an agent-instruction document whose review point is not in the
+  clone, now has the new empty cause `history-unavailable`: it is listed under
+  "DocGuard could not read" with the fix (`fetch-depth: 0` on
+  `actions/checkout`, `GIT_DEPTH: 0` on GitLab) on every run, and the exit code
+  is unchanged. A complete repository with fewer than three commits, and a
+  document with no review record at all, still block as before
+  (`docguard.strict-by-default` FR-007, FR-005).
+- **`review --accept` with several paths** recorded only the first and exited 0.
+  It now records every path in one transaction, or refuses all of them, writes
+  nothing, and names the path it could not accept (T028a).
+- **A strict row for unexamined documents said "Freshness is pass".** The
+  Adopt block, `docguard upgrade` and the could-not-read block now say
+  "Freshness did not examine N document(s) (cause)" (T028a).
+
+- **One definition of a requirement ID, shared.** `cli/shared-requirement-ids.mjs`
+  decides what counts as a requirement (FR, NFR, SC and REQ IDs in spec and
+  requirement documents; not decision records, open-item or task lists, templates,
+  task, design-element, story or acceptance IDs) and what is a template row
+  (`[slot]`, `<slot>`, `{{slot}}`, `TBD`, or no text). Requirement-Anchors' branch for
+  IDs in a form the scanner does not read now uses it, so decision, open-item and task
+  IDs (`D-7`, `OI-001`, `T-7`) no longer make it apply; unfilled template rows and
+  template documents are not requirements; the evidence lists each ID once.
+
+- **A template row is a row whose only content is the slot.** The slot rule dropped real
+  requirements whose text mentions `{file}`, `{name}`, `{count}` or `<region>` as part of a
+  sentence. A row is now a template row only when, with every slot removed, what is left is
+  the bare scaffold of a requirement sentence ("System MUST", "Users MUST be able to") or
+  nothing; a sentence that still states something is a requirement. A requirement whose text
+  sits on the lines under its ID is a requirement. Spec Kit's `[NEEDS CLARIFICATION]` example
+  rows and a filled default row with no slot are counted unless the document is a template.
+
+- **Requirement-Anchors counted identifiers that are not requirements.** Whether
+  the project "declares requirement IDs" now counts only FR, NFR, SC and REQ IDs in
+  spec and requirement documents, not decision records, open-item or question lists,
+  task lists, task IDs (T001), design elements (ARCH, MOD, SYS) or story, use-case
+  and acceptance IDs (US, STORY, UC, AC); a configured
+  `traceability.requirementPattern` is the definition. The evidence names the kind of
+  identifier it counted and the kinds it did not. A task checkbox (`[ ]`) is no longer
+  mistaken for a template placeholder. The anchors the scanner reads are unchanged.
+
+- **Generated-Staleness read a draft status out of body text.** The draft pattern's
+  lazy front-matter match could run past the closing `---` into the body, so a
+  published template whose front matter says `status: final` and whose body quotes
+  "Status: Draft / Approved" was reported as a draft. The status is read only from
+  the front matter that opens the document or from a marker, and the evidence now
+  names the file it found (`docguard.strict-by-default` FR-006).
+- **Spec-Registry could report no check beside findings.** A specification with no
+  Spec ID was a finding but not a check, so a baselined or waived finding left an
+  empty result with no cause. Every detected specification now counts as examined.
+- **Requirement-Anchors and Doc-Dependency evidence.** A template row such as
+  "System MUST [capability]" no longer counts as a requirement; tooling
+  configuration (`*.config.*`, rc and setup files) is no longer offered as the
+  project's source code or as the `covers=` example; the fix says where a Spec ID is
+  declared; requirement IDs in a form the scanner does not read (`FR-1`) are
+  reported as `layout-not-recognized` with the `traceability.requirementPattern`
+  setting that reads them.
+- **Cross-Reference no longer tells a project to move its documents.** Where the
+  documents live outside what it reads, the text names what it reads and the
+  `docs.roles` mapping; a declared collection whose glob matches nothing is
+  `needs-content`, not a layout DocGuard fails to read.
+
+- **Generated-Staleness never saw the draft marker DocGuard writes.** It looked
+  for `<!-- status: draft -->` or `status: draft` front matter, while every
+  generator writes `<!-- docguard:status draft -->`, so a generated skeleton left
+  in draft was not flagged (GST001) and a project whose only generated documents
+  were drafts was reported as having none. Both spellings are read. Under
+  `standard` this adds GST001 findings for a draft left unchanged beyond the
+  staleness window (14 days by default).
+
+- **`ARCHITECTURE.md` listed exit codes 0-3.** It now documents exit 4 (a check that
+  had to decide did not: `--fail-on-inconclusive`, `requiredChecks`).
+
+- **Releases are now published to the official MCP registry.** The listing at
+  `registry.modelcontextprotocol.io` had been stuck at 0.40.5 because
+  publishing there was a manual step. The release workflow's new
+  `publish-mcp-registry` job publishes each release with GitHub OIDC (no stored
+  secret), and the 10-minute sweep backfills the registry whenever its latest
+  version is behind the released one, so v0.47.0 is listed by the first sweep
+  after this lands. An unreadable registry publishes nothing
+  (`docguard.release-readiness` FR-007).
+- **`score` reads canonical documents kept outside `docs-canonical/`** (#625).
+  A project that lists its documents in `requiredFiles.canonical` (for example
+  under `docs/canonical/`) passed Structure, but docQuality reported every
+  document as "file missing" and scored 0%, and ALCOA+ Original and Available
+  said no canonical directory exists. docQuality now reads the same file the
+  other categories read: a `docs.roles` mapping, the default path, or the one
+  same-named entry of `requiredFiles.canonical`. ALCOA+ counts those documents,
+  so Contemporaneous also checks their age. The suggestion's `fix --doc` names
+  the role (`architecture`), not a path (`docguard.configured-canonical-paths`
+  FR-001, FR-003, FR-004).
+- **Guard checks the sections of those documents.** STR003 and STR007 skipped a
+  canonical document that was not at its default path, so a relocated document
+  missing a required section passed silently. Projects with this layout may see
+  new STR003 warnings for sections that were never checked (FR-002).
+
+### Budgets
+
+`bytes:mcp:docguard_read_section` grew by 439 bytes on the `finding-channels`
+section of DATA-MODEL, 107 over its 332-byte allowance. The section now
+documents the `context` field that Security findings carry and the rule that a
+`test-path` finding never counts toward failing a build (spec 097 FR-010).
+
+Budget-Exempt: bytes:mcp:docguard_read_section — the finding-channels section documents the new Security `context` field (spec 097 FR-010)
+
+Benchmark-Rebaselined: dev-generated-security-control — the fixture's literal named itself a placeholder, which Security no longer reports (spec 097 FR-010); a neutral secret-shaped literal replaces it and no metric moved
+Benchmark-Rebaselined: dev-generated-security-defect — the fixture's literal named itself a placeholder, which Security no longer reports (spec 097 FR-010); a neutral secret-shaped literal replaces it and no metric moved
+
+### Commits
+
+- spec(097): strict by default (#637)
+- docs: pin TestGuard 0.25.0 in the probe commands (#664)
+- docs: say which labels must stay in English in the three READMEs (#647)
+- feat(role): one agent-instruction document role (spec 094) (#633)
+- docs: note the min-release-age caveat for npx testguard-cli and the Homebrew form (#638)
+- chore: TestGuard 0.24.0, parallel and change-scoped probes (#627)
+- maint: 2026-11-11 — score reads configured canonical docs (#625); claimspec re-pin (#619) (#626)
+- [jules:test-gaps] cli/commands/mcp.mjs — two exports covered (#624)
+- fix(release): publish each release to the MCP registry and backfill it (#623)
+
+## [0.47.0] - 2026-11-10
+
+### Added
+
+- **mcp.market safety badge in the README.** mcp.market scans every server in
+  the official MCP registry and graded DocGuard A (92/100) with no critical or
+  high findings. The badge updates itself after each scan; the full report is at
+  <https://mcp.market/is-it-safe/raccioly-docguard>.
+- **The test chain follows TestGuard's dependency-closure and external-claims
+  evidence** (`docguard.requirement-anchors` FR-045, FR-046). These fields come
+  from a TestGuard evidence schema that is not yet released, so the reader is
+  tolerant and legacy evidence keeps every verdict. When a record carries its
+  import closure, a changed imported module makes the test `inconclusive`
+  (`inputs-stale`, naming the file) and an `indeterminate` closure is
+  `closure-indeterminate`. When the claims were supplied from outside the
+  repository and no claims file is configured, DocGuard reads none and reports
+  `re-verified` with reason `claims-not-compared`. A `re-verified` test that
+  rested on something not checked now lists it in `notChecked` (JSON) and
+  prints in yellow, so it is no longer indistinguishable from a full pass.
+
+### Fixed
+
+- **Installed Spec Kit extensions no longer raise ANC007**
+  (`docguard.requirement-anchors` FR-044). `specify extension add` copies an
+  extension's files into `.specify/extensions/`, and DocGuard's own extension
+  carries tags that cite DocGuard's specs. In the project that installed it,
+  `docguard anchors` reported four ANC007 findings it could not fix. Requirement
+  anchors now skip `.specify/extensions/`, like an installed package. On four
+  local projects that installed the extension, `docguard anchors` lost exactly
+  those four findings each and nothing else; a guard A/B over 47 projects
+  changed no finding.
+
+### Commits
+
+- feat(anchors): follow TestGuard dependency-closure and external-claims evidence (FR-045, FR-046) (#620)
+- docs: add mcp.market safety-grade badge (A, 92/100) (#618)
+- fix(anchors): skip files Spec Kit installed under .specify/extensions/ (FR-044) (#616)
+- spec: re-anchor docguard.release-trend-gate onto main after the #614 squash merge (#615)
+- spec(release-trend-gate): verified — SC-003 measured on the v0.46.0 release (#614)
+
+## [0.46.0] - 2026-11-04
+
+### Added
+
+- **Every check ends in a verdict** (`docguard.verdict-contract`, spec 081,
+  program issue #607).
+  - Each validator result carries a closed `verdict`: `pass`, `fail`,
+    `empty` (nothing to judge), `inconclusive` (could not decide), `blocked`
+    (threw) or `skipped` (disabled or declared N/A). Its applicability gains
+    `class` (`applicable`, `not-applicable`, `unknown`), and only a
+    `not-applicable` check can be skipped.
+  - Guard JSON adds a `verdicts` summary (counts and gaps). SARIF records
+    blocked and inconclusive checks as tool execution notifications, with
+    `executionSuccessful: false` when one is blocked. JUnit renders blocked as
+    `<error>` and inconclusive or empty as `<skipped message>`. Text output
+    prints a verdict line and the reason for every inconclusive check.
+  - `guard --fail-on-inconclusive` exits 4 when a check could not decide;
+    `ci --fail-on-inconclusive` blocks readiness (`CI_INCONCLUSIVE_BLOCKED`);
+    the GitHub Action takes `fail-on-inconclusive`. Without the flag, exit
+    codes are unchanged.
+
+- **Required checks and evidence-based promotion** (`docguard.enforcement-ladder`,
+  spec 083). `requiredChecks` in `.docguard.json` names the validators a
+  project depends on: one that does not decide makes `guard` exit 4 and `ci`
+  block, and only a reasoned N/A marker bypasses it (REQ001 when config
+  disables a required check, REQ002 for an unknown key). `ci` history now
+  records per-code counts and levels, and the new read-only `docguard policy`
+  lists advisory codes this project's history shows are ready to promote and
+  blocking codes that are noisy. In text output, a validator whose findings are all
+  informational now shows an informational row (ℹ️), not a warning (⚠️),
+  and still lists its findings.
+
+- **DocGuard runs inside AWS AI-DLC as a plugin** (`docguard.aidlc-plugin`,
+  spec 090). `extensions/aidlc/docguard/` is a third-party AI-DLC plugin, valid
+  under AI-DLC 2.11.2's own validator, whose `docguard-guard` sensor runs at the
+  code-generation and build-and-test gates. The new `docguard sensor --aidlc`
+  speaks AI-DLC's sensor contract and passes when the work in progress
+  introduced no drift compared with HEAD. Pre-existing warnings don't fail
+  gates. A missing DocGuard is recorded as "could not run", never as a pass.
+  Proven end to end through AI-DLC (clean, doc drift, code drift, missing
+  tool); CI validates and builds the plugin with a pinned, checksum-verified
+  AI-DLC release, and the release sync keeps its version equal to DocGuard's.
+  Guide: `docs/guides/aidlc.md`.
+- **AWS AI-DLC workspaces are read natively** (`docguard.aidlc-profile`, spec
+  089). A new advisory AI-DLC validator re-checks, on every change, what
+  AI-DLC verified once at its gates: traceability targets that no longer exist
+  (AID001), GAP/ORPHAN rows left in completed stages (AID002), unit
+  deliverables removed after the unit (AID003; git tells a later removal from
+  the unit's own deletion), and unreadable records (AID004). DocGuard never
+  writes AI-DLC files. COMPARISONS.md gains an AI-DLC section and corrects the
+  Kiro row.
+- **AI-DLC agent memory is governed** (`docguard.memory-governance`, spec 091).
+  Guard reports AI-DLC learned rules and CodeKB files that name deleted paths
+  or unused environment variables (MEM001, MEM002, advisory).
+  `docguard memory --export aidlc` feeds AI-DLC the facts DocGuard verified
+  (dry run unless `--write`), and `docguard memory --consolidate aidlc` groups
+  repeated stage-diary entries and flags stale ones without writing anything.
+  DocGuard never edits AI-DLC memory layers and never runs `aidlc`.
+  A rule's path counts as gone only if git history once had it, and template
+  placeholders (`<active-space>`) are never paths: a fresh AI-DLC project's
+  stock `org.md` reports nothing.
+
+- **What DocGuard tells authors to write is what its validators accept**
+  (`docguard.authoring-contract`, spec 082). One registry
+  (`cli/authoring-contract.mjs`) now holds each canonical document's sections.
+  STR003, the Doc Quality score, `explain`, the `fix` prompts and the Spec Kit
+  `docguard-fix` skill all read it. Before this, the skill and `fix` asked
+  agents for sections STR003 does not accept, so an agent following
+  DocGuard's guidance wrote documents that failed DocGuard: "Technology
+  Choices" instead of Tech Stack, "Test Framework" instead of Test
+  Categories, "Data Structures" instead of Entities. A round-trip test feeds
+  every piece of guidance and every template back through the validators.
+  New STR007 reports a section the active profile requires (the
+  `enterprise-ai` profile's Risk Assessment and Threat Model, which nothing
+  read before). It is informational by default.
+- **Every document parser is fuzzed on every test run**
+  (`docguard.validator-fuzz`, spec 088). `tools/fuzz.mjs` is a seeded,
+  dependency-free fuzzer, and `npm test` runs it with a fixed seed. Each of 19
+  text parsers must not throw, must answer the same twice, and must finish
+  within time linear in its input. That covers requirement IDs, ADRs, AI-DLC
+  stage progress, waiver metadata, headings, doc sections, covers lists,
+  lifecycle status, API tables, HTML comments and `.docguardignore`.
+  `npm run fuzz -- --cases 20000 --save` runs deep and keeps what it finds.
+- **A release is compared with the previous release before it ships**
+  (`docguard.release-trend-gate`, spec 087). A new `release-gate` job in
+  `release.yml` runs the previous release's CLI and the candidate over the
+  repository and the benchmark fixtures. It fails unless this section names
+  every finding code whose findings changed, and any exit-code change. It also
+  re-runs the budgets and the precision benchmark against the previous tag.
+  Maintainer tooling only (`tools/release-ab.mjs`, `release-gate.json`); the
+  package is unchanged.
+- **DORA's documentation and AI capabilities, from the repository**
+  (`docguard.dora-evidence`, spec 092). `docguard score --dora` maps facts
+  DocGuard already computes onto DORA's eight documentation-quality survey
+  items and its AI Capabilities Model:
+  - doc and code agreement;
+  - the doc lock;
+  - Agent Readability;
+  - runbooks;
+  - commit size over the last 90 days;
+  - what git tracks.
+
+  Each item is labeled `deterministic`, `proxy` or `survey-only`. It is
+  `null`, with a reason, when there is no evidence. The view is display-only,
+  like ALCOA+. `docguard_docs_for_path` now gives each referencing doc's
+  `lifecycle`, so agents can skip superseded docs. It also gives that doc's
+  open findings when the AI-DLC sensor has cached a guard run for the current
+  tree state.
+- **Decision records are checked** (`docguard.decision-records`, spec 086). A
+  new advisory Decision-Records validator reads ADRs (one file with
+  `## ADR-NNN` sections, or one file per decision) and reports a missing or
+  unknown status (DEC001), a link or index row naming no record (DEC002),
+  one-way supersession (DEC003), a superseded status without a successor or
+  the reverse (DEC004), an index that disagrees with its record (DEC005), and
+  Spec Kit clarifications or AI-DLC `[Answer]:` tags left unanswered (DEC006).
+  Disable with `"validators": { "decisionRecords": false }`.
+- **The Spec Kit chain is checked end to end** (`docguard.upstream-coverage`,
+  spec 085). For each feature, the Spec-Kit validator reports requirements no
+  task or plan cites (SPK013), cited IDs the spec does not define (SPK014), a
+  plan or task list that names no upstream (SPK015), and user stories with no
+  `[USn]` task (SPK016). The codes are advisory by default and never change the
+  exit code until a project promotes them with `findingSeverity`; ranges,
+  sub-IDs, IDs qualified by another spec, and IDs in code spans are handled.
+  A requirement ID after a document name counts as that document's only for
+  requirements documents (REQUIREMENTS, PRD, SRS, BRD): "TEST-SPEC, CHANGELOG
+  (FR-007)" in a task still cites the spec's FR-007.
+
+- **Every suppression can name an owner and an end date** (`docguard.accountable-suppressions`,
+  spec 084). Inline pragmas, validator and section N/A markers and
+  `.docguardignore` reasons accept trailing `owner:` and `expires:` tokens, and
+  `.docguard.json` ignore arrays accept `{ pattern, reason, owner, expires }`
+  objects. An expired suppression of any kind stops suppressing.
+  `suppressions.requireOwner` (IGN004) and `suppressions.maxDays` (IGN005)
+  make waivers accountable; `docguard ignore --owner` filters by owner. Forms
+  without the new tokens read exactly as before.
+
+### Changed
+
+- **The Doc Quality score now asks for the same sections as STR003**
+  (spec 082). For a project without a database (`needsDatabase: false`) or
+  environment variables (`needsEnvVars: false`), it no longer counts the
+  Entities or Environment Variables section, whether the document has it or
+  not. Across 45 local projects, 3 Doc Quality scores moved by 2 points:
+  two rose and one fell, where the exempt sections were present. No total
+  score, grade or exit code changed.
+
+- **DocGuard's own CI keeps its history between runs** (Recipe 4b, spec 083).
+  Every CI run restores the `.docguard/history.jsonl` that main saved, records
+  one more entry, and runs `docguard policy` on it. Only a push to main saves
+  the history, so a pull request never writes what main reads. Until now each
+  runner started empty, and `policy` could never recommend a promotion here.
+- **`docguard fix` has tests for its JSON, history, write and prompt modes**
+  (`tests/fix-apply.test.mjs`, contributed by the scheduled test-gap task).
+
+### Fixed
+
+- **FRS005 counts only DRIFT comments that Drift would log**
+  (`docguard.calibrated-finding-channels` FR-022). It counted any added line
+  containing `DRIFT:`, so a `// DRIFT:` inside a test's string fixture asked
+  for a DRIFT-LOG review. It now uses Drift's own file and comment rules, and
+  reads file names from the diff with fixed prefixes. A hermetic A/B over 47
+  local projects changed no finding or exit code.
+
+- **A long line full of HTML comments no longer stalls guard** (spec 088).
+  The comment reader re-masked the rest of the line's code spans for every
+  comment, so its time grew with the square of the comment count. One 265 KB
+  line with 3,333 `docguard:section` comments took 9.7 s, and now takes under
+  1 ms. Output is unchanged: a differential run over 590,732 lines found no
+  difference. Docs-Sync, requirement parsing and instruction pointers all read
+  through it.
+
+- **A git call that fails is a gap, not a finding.** On a loaded machine
+  `git check-ignore` could fail to spawn, and PSR002 then reported every
+  unresolved pointer at high confidence; a failed `git grep` at HEAD could
+  make REF001 report a documented symbol as removed. Shared git helpers now
+  retry a transient spawn error once, then record the failure on the
+  validator that was running. PSR002 and REF001 withhold what git could not
+  answer and say how much. Because one failed call can leave shared inputs
+  incomplete for every check (a fault-injection run turned 288 TRC004 into
+  476 on one project), every absence claim (a missing pointer, symbol, test,
+  link, source, revision or implementation evidence) is withheld while any
+  gap stands, and the checks it affected report `inconclusive`. Private git
+  calls in Document-Lifecycle, Spec-Registry, revision anchors, doc locks and
+  task evidence now record gaps too; Document-Lifecycle reports a gap as
+  `partial` instead of DLC003. `--update-baseline` refuses to freeze a run
+  with a gap, so withheld findings cannot drop out of the baseline.
+
+### Budgets
+
+The `docguard_docs_for_path` MCP response is 612 bytes larger than in 0.45.2,
+over its 489-byte allowance. 36 bytes are the new `docs` map (spec 092); the
+rest is reference text the tool returns, because TEST-SPEC names
+`cli/findings.mjs` in one more row.
+
+Budget-Exempt: bytes:mcp:docguard_docs_for_path — 36 bytes are spec 092's docs map; the rest is one more TEST-SPEC row naming cli/findings.mjs, returned as reference text
+
+### Commits
+
+- spec: re-anchor 083 onto main after the #610 squash; refresh registry (#611)
+- Pre-0.46.0: re-anchor 081–092, bring in #609, CI keeps its history, 083 verified, FRS005 precision (#610)
+- DocGuard × AI-DLC program: verdicts, enforcement ladder, AI-DLC plugin, DORA evidence, authoring contract, release gate, fuzzing (specs 081–092) (#608)
+
+## [0.45.2] - 2026-11-02
+
+### Changed
+  Requirement-anchor links that "lost their code" (ANC003), a stale spec
+  registry (SPR001), checked tasks without annotations (SPR006) and asset
+  paths covering no file (SPR009) are withheld the same way: on DocGuard's
+  own repository, a failing `git ls-files` had produced 25 ANC003 and one
+  SPR001 before this.
+
+- **GitHub Actions pins move to their latest patch/minor releases** (#604).
+  CI, release and the published `action.yml` now run `actions/setup-node`
+  v7.1.0, `actions/upload-artifact` v7.0.2, `actions/download-artifact`
+  v8.0.2, `actions/setup-python` v7.1.0, `pypa/gh-action-pypi-publish`
+  v1.14.3, `google/osv-scanner-action` v2.7.0 and `websec-validator` v0.22.3.
+  The CI workflows that `docguard init` and the Spec Kit extension generate
+  pin the same setup-node and upload-artifact releases. Every commit SHA was
+  checked against its official release tag before it was recorded as reviewed.
+
+### Fixed
+
+- **Counts are read whole, and only when they are counts**
+  (`docguard.consumer-report-precision`, #593, #594, #596).
+  - `1,183 checks` was read as `183 checks`, and `docguard fix --write` would
+    have rewritten a correct number. Every count pattern now reads thousands
+    separators. The fix rewrites either spelling of the stale number and keeps
+    the document's digit grouping.
+  - A count no longer starts inside an identifier, a version or a ratio.
+    `FR365 tests`, `FR-365`, `#365` and `v3.65` are not test counts.
+  - `400 cases across 20 test files` is no longer a claim of 20 test cases.
+    Counts of test files, suites, modules and runs are not compared with
+    declared cases, while `20 test cases` still is.
+- **SPK010 no longer says a git-ignored file was "never changed"** (#597).
+  Git cannot observe an ignored, untracked file such as a local diagnostic
+  receipt, so its absence from the feature's history proves nothing. A
+  tracked file is still reported, even under an ignore rule.
+- **DSP001 reads the overlap where the document names the file** (#598).
+  The removed-token overlap was computed over the whole document. A test file
+  named once in an inventory table was therefore paired with common words
+  from unrelated sections, and from other rows of the same table, which
+  blocked `guard --fail-on-warning`. It is now counted in the smallest
+  section holding the reference, without the table rows that name other
+  files.
+- **Auth middleware behind a path the router reader cannot read no longer
+  marks every route as protected** (#595, found by the Jules bug-hunt
+  routine). `router.use(API_PREFIX, requireAuth)` covers an unknown scope, so
+  it is now recorded in `scan.unresolved`. A `use()` whose middleware is not
+  auth records nothing.
+- **The anchor-cache tests pass on CI** (#599). They asserted an enabled
+  cache, but the cache turns itself off whenever `CI` is set.
+- **The unreadable-git test accepts the CI runners' newer git wording**
+  (`docguard.unreadable-git-metadata`). The runners' git now reports
+  `gitfile does not point to a valid repository` where it used to say `not a
+  git repository`. DocGuard already reported git's own first line; only the
+  test pinned the old text. Test-only.
+
+### Commits
+
+- chore(deps): bump the all-actions group with 8 updates (#604)
+- chore(deps): bump @babel/parser (#603)
+- chore: re-anchor spec 080 to main after the squash merge of #601 (#602)
+- maint: 2026-11-01 — spec 080 implementation outcomes (verified) (#601)
+- fix: counts, SPK010, DSP001 and router auth say only what they can prove (spec 080) (#600)
+
 ## [0.45.1] - 2026-10-16
 
 ### Changed

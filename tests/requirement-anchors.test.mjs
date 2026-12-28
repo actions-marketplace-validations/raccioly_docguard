@@ -19,12 +19,13 @@
  * @req docguard.requirement-anchors#FR-041
  * @req docguard.requirement-anchors#SC-002
  */
+import { makeTempDir } from './helpers/temp-dir.mjs';
 import { describe, it, after } from 'node:test';
 import { strict as assert } from 'node:assert';
 import { spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { tmpdir } from 'node:os';
+
 import { computeLinks, linkKey, requirementFingerprint } from '../cli/scanners/anchors.mjs';
 import { resolveFileAnchors } from '../cli/scanners/anchor-tags.mjs';
 import { requirementPatterns } from '../cli/shared-requirements.mjs';
@@ -37,7 +38,7 @@ const EXPECTED = JSON.parse(readFileSync(join(FIXTURE, 'expected.json'), 'utf8')
 const dirs = [];
 after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
 const copyFixture = () => {
-  const dir = mkdtempSync(join(tmpdir(), 'dg-anchors-'));
+  const dir = makeTempDir('dg-anchors-');
   dirs.push(dir);
   cpSync(FIXTURE, dir, { recursive: true });
   rmSync(join(dir, 'expected.json'));
@@ -156,6 +157,28 @@ describe('fingerprints follow the code, not its formatting (FR-010, FR-011)', ()
     assert.equal(requirementFingerprint('- **FR-1**: a  b\n  c'), requirementFingerprint('- **FR-1**: a b\r\n  c '));
     assert.notEqual(requirementFingerprint('- **FR-1**: a b\n  c'), requirementFingerprint('- **FR-1**: a b\n  d'));
   });
+});
+
+// @req docguard.requirement-anchors#FR-044
+describe('installed Spec Kit extensions are not read for tags (FR-044)', () => {
+  const STRAY = '# @implements vendor.tool#FR-001\nname: stray\n';
+  const problemsIn = dir => computeLinks(dir, {}, { noCache: true }).problems.filter(p => p.code === 'ANC007').map(p => p.file);
+
+  for (const tracked of [false, true]) {
+    it(`skips .specify/extensions/ and still reports the same tag elsewhere (${tracked ? 'tracked files' : 'no git'})`, () => {
+      const dir = copyFixture();
+      writeFileSync(join(dir, 'stray.yml'), STRAY);
+      cpSync(join(dir, 'stray.yml'), join(dir, '.specify/extensions/vendor/extension.yml'), { recursive: true });
+      if (tracked) {
+        fixtureGit(dir, ['init', '-q']);
+        fixtureGit(dir, ['add', '-A']);
+      }
+      assert.ok(existsSync(join(dir, '.specify/extensions/vendor/extension.yml')));
+      const files = problemsIn(dir);
+      assert.ok(files.includes('stray.yml'), JSON.stringify(files));
+      assert.equal(files.some(f => f.startsWith('.specify/extensions/')), false, JSON.stringify(files));
+    });
+  }
 });
 
 describe('opt-in and the cache (FR-026, FR-041)', () => {

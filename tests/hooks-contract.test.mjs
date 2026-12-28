@@ -1,12 +1,11 @@
 // @req docs-canonical/REQUIREMENTS.md#FR-024
+import { makeTempDir } from './helpers/temp-dir.mjs';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import { strict as assert } from 'node:assert';
-import {
-  chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync,
-} from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+
 import { runHooks } from '../cli/commands/hooks.mjs';
 import { safeWrite } from '../cli/writers/generate-io.mjs';
 
@@ -14,7 +13,7 @@ import { safeWrite } from '../cli/writers/generate-io.mjs';
 // global and system Git configuration, so a contributor's global core.hooksPath
 // neither receives these hooks nor makes the installer refuse.
 // @req docguard.hooks-repo-scope#FR-006
-const isolatedGitConfig = join(mkdtempSync(join(tmpdir(), 'dg-gitcfg-')), 'gitconfig');
+const isolatedGitConfig = join(makeTempDir('dg-gitcfg-'), 'gitconfig');
 writeFileSync(isolatedGitConfig, '');
 process.env.GIT_CONFIG_GLOBAL = isolatedGitConfig;
 process.env.GIT_CONFIG_NOSYSTEM = '1';
@@ -35,7 +34,7 @@ describe('generated enforcement shell contracts', () => {
   let bin;
 
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'docguard hook contract '));
+    dir = makeTempDir('docguard hook contract ');
     bin = join(dir, 'bin');
     mkdirSync(bin);
     mkdirSync(join(dir, '.git'));
@@ -120,14 +119,14 @@ esac`);
       it(`enforces guard exit ${code}, auto-fix=${autoFix}`, () => {
         fixture();
         const result = run('pre-commit', { GUARD_EXIT: String(code) }, autoFix);
-        // 0 = clean, 2 = warnings only, 3 = project not initialised. Everything
+        // 0 = clean, 2 = warnings only, 3 = project not initialized. Everything
         // else is a real failure and must block. 3 is NOT a lenient catch-all:
         // it is set only when .docguard.json is absent, so a tool that was never
         // adopted cannot stop a commit, while an adopted project still fails on 1.
         const passes = code === 0 || code === 2 || code === 3;
         expect(result, passes ? 0 : 1);
         if (code === 2) assert.match(result.stdout, /warnings — commit allowed/);
-        if (code === 3) assert.match(result.stdout, /not initialised/);
+        if (code === 3) assert.match(result.stdout, /not initialized/);
       });
     }
   }

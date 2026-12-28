@@ -13,6 +13,11 @@
  * @implements docguard.first-spec-preflight#FR-004
  */
 
+import { cachedInRun } from '../run-context.mjs';
+import { resolveStatePath } from '../shared-state-paths.mjs';
+import { contentMatchesEntry, parseSpecId, resolveSpecId } from './spec-ids.mjs';
+export { parseSpecId };
+import { runGit } from '../shared-git.mjs';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -34,6 +39,8 @@ const CONTEXT = new Set(['current', 'retired']);
 const RETIREMENT = new Set([null, 'completed', 'superseded', 'abandoned']);
 const STORAGE = new Set(['working_tree', 'git_history']);
 const PERSISTENCE = new Set([null, 'flow_back', 'flow_forward', 'living']);
+/** The values a person may record (docguard.completion-one-commit#FR-003). */
+export const PERSISTENCE_VALUES = Object.freeze(['living', 'flow_forward', 'flow_back']);
 const STOP_TERMS = new Set(['must', 'should', 'with', 'from', 'that', 'this', 'have', 'into']);
 
 const posix = path => path.split(sep).join('/').replace(/^\.\//, '');
@@ -132,6 +139,22 @@ function reconcileLegacyForms(recorded, projected, artifactDigests) {
   }
   return { value, forms: [...forms].sort() };
 }
+/**
+ * Current specs whose delivery is `verified` or `released` and whose entry has
+ * no recorded outcome. `approve` cannot set those states and `complete` always
+ * records an outcome with them, so such an entry was edited by hand (or
+ * predates outcomes).
+ * @implements docguard.completion-one-commit#FR-011
+ */
+export function unrecordedCompletions(registry) {
+  return (registry?.specs || [])
+    .filter(spec => spec.reviewed?.lifecycle?.context === 'current'
+      && ['verified', 'released'].includes(spec.reviewed?.lifecycle?.delivery)
+      && !(spec.reviewed?.reconciliation?.outcomes || []).length)
+    .map(spec => spec.specId)
+    .sort((a, b) => a.localeCompare(b));
+}
+
 /** The registry's one order for unordered string lists. */
 export const sortedUnique = values => [...new Set(values)].sort((a, b) => a.localeCompare(b));
 
@@ -151,6 +174,38 @@ export function canonicalOutcome(outcome) {
     successor: outcome.successor ?? null,
     ...(outcome.reanchoredFrom ? { reanchoredFrom: outcome.reanchoredFrom } : {}),
     ...(outcome.narrowedFrom ? { narrowedFrom: outcome.narrowedFrom } : {}),
+    ...(outcome.approvedBy ? { approvedBy: canonicalApprover(outcome.approvedBy) } : {}),
+  };
+}
+
+const APPROVER_KINDS = new Set(['person', 'agent']);
+const APPROVER_TEXT = /^[^\r\n]{1,100}$/;
+
+/**
+ * Who recorded an approval or a completion (docguard.agent-approvals#FR-001):
+ * a person or an agent, its role, and optionally its model and a tracked
+ * evidence file. Absent means a person; nothing writes that default.
+ * @implements docguard.agent-approvals#FR-001
+ */
+export function validApprover(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (Object.keys(value).some(key => !['kind', 'role', 'model', 'evidence'].includes(key))) return false;
+  if (!APPROVER_KINDS.has(value.kind)) return false;
+  if (value.role !== undefined && !(typeof value.role === 'string' && APPROVER_TEXT.test(value.role) && value.role.trim())) return false;
+  if (value.kind === 'agent' && value.role === undefined) return false;
+  if (value.model !== undefined && !(typeof value.model === 'string' && APPROVER_TEXT.test(value.model) && value.model.trim())) return false;
+  if (value.evidence !== undefined && !(typeof value.evidence === 'string' && value.evidence.length <= 500
+    && !value.evidence.startsWith('/') && !value.evidence.split('/').includes('..') && !/[\\\r\n]/.test(value.evidence) && value.evidence.trim())) return false;
+  return true;
+}
+
+/** The one key order an approver is written in, so a write equals its re-projection. */
+export function canonicalApprover(value) {
+  return {
+    kind: value.kind,
+    ...(value.role !== undefined ? { role: value.role } : {}),
+    ...(value.model !== undefined ? { model: value.model } : {}),
+    ...(value.evidence !== undefined ? { evidence: value.evidence } : {}),
   };
 }
 
@@ -224,12 +279,7 @@ function isSafeFile(projectDir, path) {
   } catch { return false; }
 }
 
-export function parseSpecId(content) {
-  const header = content.split('\n').slice(0, 80).join('\n');
-  const comment = header.match(/<!--\s*docguard:spec-id\s+([^\s>]+)\s*-->/i);
-  const field = header.match(/(?:^|\n)\s*(?:#{1,6}\s*)?(?:\*\*)?Spec ID(?:\*\*)?\s*:\s*(?:`([^`]+)`|([^\s\n]+))/i);
-  return (comment?.[1] || field?.[1] || field?.[2] || '').trim() || null;
-}
+// parseSpecId lives in ./spec-ids.mjs and is re-exported above to avoid a circular ESM import.
 
 function readJson(path, label) {
   if (!existsSync(path)) return { exists: false, value: null, error: null };
@@ -329,11 +379,14 @@ function validatedControl(entry, issues) {
   rejectUnknownKeys(reviewed, new Set(['lifecycle', 'relations', 'scope', 'reconciliation']), `${entry.specId}.reviewed`, issues);
   if (!reviewed || typeof reviewed !== 'object' || Array.isArray(reviewed)) return fallback;
   const lifecycle = reviewed.lifecycle || {};
-  rejectUnknownKeys(lifecycle, new Set(['approval', 'delivery', 'context', 'retirementReason', 'storage', 'persistenceModel', 'origin']), `${entry.specId}.reviewed.lifecycle`, issues);
+  rejectUnknownKeys(lifecycle, new Set(['approval', 'delivery', 'context', 'retirementReason', 'storage', 'persistenceModel', 'origin', 'approvedBy']), `${entry.specId}.reviewed.lifecycle`, issues);
   // docguard.as-built-specs#FR-004: optional, and serialized only when set, so
   // every registry written before this field existed stays byte-identical.
   if (lifecycle.origin !== undefined && lifecycle.origin !== 'as_built') {
     issues.push({ code: 'SPR003', path: SPEC_REGISTRY_PATH, message: `Invalid lifecycle.origin for ${entry.specId || '<unknown spec>'}.` });
+  }
+  if (lifecycle.approvedBy !== undefined && !validApprover(lifecycle.approvedBy)) {
+    issues.push({ code: 'SPR003', path: SPEC_REGISTRY_PATH, message: `Invalid lifecycle.approvedBy for ${entry.specId || '<unknown spec>'}.` });
   }
   const checks = [
     ['approval', APPROVAL], ['delivery', DELIVERY], ['context', CONTEXT],
@@ -357,10 +410,11 @@ function validatedControl(entry, issues) {
   const outcomes = reconciliation.outcomes ?? [];
   if (!Array.isArray(outcomes) || outcomes.length > 20 || outcomes.some(outcome => {
     if (!outcome || typeof outcome !== 'object' || Array.isArray(outcome)) return true;
-    const allowed = new Set(['revision', 'reason', 'evidence', 'deviations', 'successor', 'reanchoredFrom', 'narrowedFrom']);
+    const allowed = new Set(['revision', 'reason', 'evidence', 'deviations', 'successor', 'reanchoredFrom', 'narrowedFrom', 'approvedBy']);
     return Object.keys(outcome).some(key => !allowed.has(key))
       || (outcome.reanchoredFrom !== undefined && !validReanchor(outcome.reanchoredFrom))
       || (outcome.narrowedFrom !== undefined && !validNarrowing(outcome.narrowedFrom))
+      || (outcome.approvedBy !== undefined && !validApprover(outcome.approvedBy))
       || !/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/.test(outcome.revision || '')
       || typeof outcome.reason !== 'string' || !outcome.reason.trim() || outcome.reason.length > 500
       || !Array.isArray(outcome.evidence) || outcome.evidence.length > 100
@@ -381,6 +435,8 @@ function validatedControl(entry, issues) {
         storage: STORAGE.has(lifecycle.storage) ? lifecycle.storage : fallback.reviewed.lifecycle.storage,
         persistenceModel: PERSISTENCE.has(lifecycle.persistenceModel) ? lifecycle.persistenceModel : null,
         ...(lifecycle.origin === 'as_built' ? { origin: 'as_built' } : {}),
+        // docguard.agent-approvals#FR-001: serialized only when recorded.
+        ...(lifecycle.approvedBy !== undefined && validApprover(lifecycle.approvedBy) ? { approvedBy: canonicalApprover(lifecycle.approvedBy) } : {}),
       },
       relations: {
         extends: validateSpecIdArray(relations.extends ?? [], `${entry.specId}.relations.extends`, entry.specId, issues),
@@ -408,16 +464,17 @@ function validatedControl(entry, issues) {
 }
 
 export function readSpecRegistry(projectDir) {
-  const loaded = readJson(resolve(projectDir, SPEC_REGISTRY_PATH), SPEC_REGISTRY_PATH);
+  const state = resolveStatePath(projectDir, 'specs');
+  const loaded = readJson(state.abs, state.rel);
   if (!loaded.exists || loaded.error) return loaded;
   const value = loaded.value;
   if (value?.$schema !== SPEC_REGISTRY_SCHEMA_URL || !ACCEPTED_SCHEMA_VERSIONS.includes(value?.schemaVersion)
     || !Array.isArray(value?.specs) || !Array.isArray(value?.tombstones)) {
-    return { exists: true, value: null, error: `${SPEC_REGISTRY_PATH} does not use a supported schema version.` };
+    return { exists: true, value: null, error: `${state.rel} does not use a supported schema version.` };
   }
   const topKeys = new Set(['$schema', 'schemaVersion', 'specs', 'tombstones']);
   const unknownTop = Object.keys(value).filter(key => !topKeys.has(key));
-  if (unknownTop.length) return { exists: true, value: null, error: `${SPEC_REGISTRY_PATH} has unknown field(s): ${unknownTop.join(', ')}.` };
+  if (unknownTop.length) return { exists: true, value: null, error: `${state.rel} has unknown field(s): ${unknownTop.join(', ')}.` };
   const shapeIssues = registryShapeIssues(value);
   if (shapeIssues.length > 0) {
     return { exists: true, value: null, error: shapeIssues.map(issue => issue.message).join(' ') };
@@ -425,7 +482,7 @@ export function readSpecRegistry(projectDir) {
   return loaded;
 }
 
-function trackedAndClean(projectDir, path) {
+export function trackedAndCleanOne(projectDir, path) {
   const tracked = spawnSync('git', ['ls-files', '--error-unmatch', '--', path], {
     cwd: projectDir, stdio: 'ignore',
   });
@@ -435,17 +492,54 @@ function trackedAndClean(projectDir, path) {
   return working.status === 0 && staged.status === 0;
 }
 
+/**
+ * `trackedAndClean(path)` for many paths of one scan. The per-path answer is
+ * three git processes; a registry of ~100 specs asked it ~100 times, ~3 s of a
+ * guard run that is itself bounded in CI. The index and the changed paths are
+ * read once (`ls-files`, `diff --name-only`, `diff --cached --name-only`), and a path git would read as
+ * a pathspec (a glob, a magic prefix, `.`/`..`, a backslash) or one the index
+ * does not list falls back to the per-path answer, so the verdict is the same.
+ */
+export function trackedAndCleanChecker(projectDir, paths = null) {
+  let snapshot;
+  const isPlain = path => typeof path === 'string' && path !== '' && !/[*?[\]\\:]|^\.{1,2}(\/|$)|\/\.{1,2}(\/|$)|^\/|\/\/|\/$/.test(path);
+  // The paths this scan will ask about bound the reads, so a large repository costs what the registry names.
+  const pathspec = paths ? ['--', ...paths.filter(isPlain).map(p => `:(literal)${p}`)] : [];
+  const read = () => {
+    const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
+    // All three answer relative to the project directory, which may be a
+    // subdirectory of the repository (`status` would print repository paths).
+    const listed = runGit(projectDir, ['ls-files', '-z', ...pathspec], { env, maxBuffer: 32 * 1024 * 1024 });
+    const working = runGit(projectDir, ['diff', '--name-only', '-z', '--no-renames', '--relative', ...pathspec], { env, maxBuffer: 32 * 1024 * 1024 });
+    const staged = runGit(projectDir, ['diff', '--cached', '--name-only', '-z', '--no-renames', '--relative', ...pathspec], { env, maxBuffer: 32 * 1024 * 1024 });
+    if ([listed, working, staged].some(r => r.error || r.status !== 0)) return null;
+    return {
+      tracked: new Set(listed.stdout.split('\0').filter(Boolean)),
+      dirty: new Set([...working.stdout.split('\0'), ...staged.stdout.split('\0')].filter(Boolean)),
+    };
+  };
+  return path => {
+    const plain = isPlain(path) && (!paths || paths.includes(path));
+    if (!plain) return trackedAndCleanOne(projectDir, path);
+    if (snapshot === undefined) snapshot = read();
+    if (snapshot === null || !snapshot.tracked.has(path)) return trackedAndCleanOne(projectDir, path);
+    return !snapshot.dirty.has(path);
+  };
+}
+
 /** Reviewed lifecycle that may defer implementation-time traceability. */
 export function trustedSpecLifecycleIndex(projectDir) {
   const trusted = new Map();
+  const state = resolveStatePath(projectDir, 'specs');
   const loaded = readSpecRegistry(projectDir);
+  const trackedAndClean = trackedAndCleanChecker(projectDir, [state.rel, ...(Array.isArray(loaded.value?.specs) ? loaded.value.specs : []).map(entry => entry?.path)]);
   if (loaded.error || loaded.value?.schemaVersion !== SPEC_REGISTRY_SCHEMA_VERSION) return trusted;
-  if (!trackedAndClean(projectDir, SPEC_REGISTRY_PATH)) return trusted;
+  if (!trackedAndClean(state.rel)) return trusted;
   for (const entry of loaded.value.specs) {
-    if (!entry?.specId || !entry?.path || !trackedAndClean(projectDir, entry.path)) continue;
+    if (!entry?.specId || !entry?.path || !trackedAndClean(entry.path)) continue;
     let content;
     try { content = readFileSync(resolve(projectDir, entry.path), 'utf8'); } catch { continue; }
-    if (parseSpecId(content) !== entry.specId) continue;
+    if (!contentMatchesEntry(content, entry)) continue;
     const artifact = entry.observed?.artifacts?.find(item => item.path === entry.path);
     if (!artifact || !digestMatches(artifact.digest, content)) continue;
     if (entry.reviewed?.lifecycle?.context !== 'current' || entry.reviewed.lifecycle.storage !== 'working_tree') continue;
@@ -463,15 +557,17 @@ export function trustedSpecLifecycleIndex(projectDir) {
  */
 export function uncommittedPlannedSpecLifecycleIndex(projectDir) {
   const candidates = new Map();
+  const state = resolveStatePath(projectDir, 'specs');
   const loaded = readSpecRegistry(projectDir);
+  const trackedAndClean = trackedAndCleanChecker(projectDir, [state.rel, ...(Array.isArray(loaded.value?.specs) ? loaded.value.specs : []).map(entry => entry?.path)]);
   if (loaded.error || loaded.value?.schemaVersion !== SPEC_REGISTRY_SCHEMA_VERSION) return candidates;
-  if (trackedAndClean(projectDir, SPEC_REGISTRY_PATH)) return candidates;
+  if (trackedAndClean(state.rel)) return candidates;
   for (const entry of loaded.value.specs) {
     if (entry?.reviewed?.lifecycle?.delivery !== 'planned' || !entry.specId || !entry.path) continue;
-    if (!trackedAndClean(projectDir, entry.path)) continue;
+    if (!trackedAndClean(entry.path)) continue;
     let content;
     try { content = readFileSync(resolve(projectDir, entry.path), 'utf8'); } catch { continue; }
-    if (parseSpecId(content) !== entry.specId) continue;
+    if (!contentMatchesEntry(content, entry)) continue;
     const artifact = entry.observed?.artifacts?.find(item => item.path === entry.path);
     if (!artifact || !digestMatches(artifact.digest, content)) continue;
     if (entry.reviewed.lifecycle.context !== 'current' || entry.reviewed.lifecycle.storage !== 'working_tree') continue;
@@ -496,10 +592,10 @@ function taskCompletion(path) {
  * @implements docguard.lifecycle-evidence-gaps#FR-002
  */
 export function untrackedRequirementEvidence(projectDir) {
-  const r = spawnSync('git', ['ls-files', '--others', '--exclude-standard', '-z'], {
-    cwd: projectDir, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
+  const r = runGit(projectDir, ['ls-files', '--others', '--exclude-standard', '-z'], {
+    operation: 'git ls-files --others', answers: [0], maxBuffer: 16 * 1024 * 1024,
   });
-  if (r.status !== 0) return [];
+  if (r.status !== 0 || r.error) return [];
   const out = [];
   for (const rel of r.stdout.split('\0').filter(Boolean).map(posix).sort()) {
     if (!isTestSource(rel)) continue;
@@ -511,10 +607,10 @@ export function untrackedRequirementEvidence(projectDir) {
 }
 
 function projectFiles(projectDir) {
-  const tracked = spawnSync('git', ['ls-files', '-z'], {
-    cwd: projectDir,
-    encoding: 'utf8',
-    maxBuffer: 16 * 1024 * 1024,
+  // docguard.verdict-contract#FR-004: a failure while git is readable is a gap;
+  // the working-tree walk below then widens the inputs, which guard accounts for.
+  const tracked = runGit(projectDir, ['ls-files', '-z'], {
+    operation: 'git ls-files (spec registry)', answers: [0], maxBuffer: 16 * 1024 * 1024,
   });
   // During a conflicted merge `git ls-files` lists an unmerged path once per
   // stage (up to three times), which counted its evidence up to three times.
@@ -578,7 +674,8 @@ function registryShapeIssues(registry) {
     }
     if (ids.has(entry.specId)) issues.push({ code: 'SPR002', path: SPEC_REGISTRY_PATH, message: `Registry reuses immutable spec ID ${entry.specId}.` });
     ids.add(entry.specId);
-    rejectUnknownKeys(entry, new Set(['specId', 'path', 'reviewed', 'intent', 'observed']), `${entry.specId}`, issues);
+    rejectUnknownKeys(entry, new Set(['specId', 'idSource', 'path', 'reviewed', 'intent', 'observed']), `${entry.specId}`, issues);
+    if (entry.idSource !== undefined && entry.idSource !== 'path') issues.push({ code: 'SPR003', path: SPEC_REGISTRY_PATH, message: `${entry.specId}.idSource must be "path" when present.` });
     validatedControl(entry, issues);
   }
   return issues;
@@ -635,12 +732,19 @@ function relationGraphIssues(specs) {
 }
 
 export function projectSpecRegistry(projectDir, config = {}, options = {}) {
+  if (options && options.draftPath) return _projectSpecRegistryUncached(projectDir, config, options);
+  const key = `registry:${resolve(projectDir)}\0${JSON.stringify(config?.specRegistry || null)}\0${JSON.stringify(config?.specKit?.specRoots || null)}`;
+  return cachedInRun('specs', key, () => _projectSpecRegistryUncached(projectDir, config, options), projectDir);
+}
+
+function _projectSpecRegistryUncached(projectDir, config = {}, options = {}) {
   const existing = readSpecRegistry(projectDir);
   const issues = [];
   if (existing.error) issues.push({ code: 'SPR003', path: SPEC_REGISTRY_PATH, message: existing.error });
   issues.push(...registryShapeIssues(existing.value));
   const existingById = new Map((existing.value?.specs || []).map(entry => [entry.specId, entry]));
-  const detected = detectSpecKit(projectDir);
+  const existingByPath = new Map((existing.value?.specs || []).filter(entry => entry?.idSource === 'path').map(entry => [entry.path, entry]));
+  const detected = detectSpecKit(projectDir, config);
   const files = projectFiles(projectDir);
   const patterns = requirementPatterns(config);
   const testReferences = scanTestFilesForReferences(projectDir, files, patterns);
@@ -662,13 +766,19 @@ export function projectSpecRegistry(projectDir, config = {}, options = {}) {
       issues.push({ code: 'SPR003', path, message: `Cannot read spec: ${error.message}` });
       continue;
     }
-    const specId = parseSpecId(content);
+    // docguard.spec-ids-from-path#FR-003: a declared ID wins; with specRegistry.idFrom "path" a spec
+    // without one takes the ID its registry entry already records, or the one its folder gives it.
+    const resolved = resolveSpecId({ projectDir, config, relPath: path, content, recorded: existingByPath.get(path) });
+    const specId = resolved.id;
     if (!specId || !SPEC_ID_RE.test(specId)) {
-      issues.push({ code: 'SPR002', path, message: 'Spec needs an immutable lowercase `Spec ID` (3-128 letters, digits, dots, underscores, or hyphens).' });
+      issues.push({ code: 'SPR002', path, message: resolved.source === 'path'
+        ? `The ID derived from this spec's folder, ${specId}, is not a valid Spec ID (3-128 lowercase letters, digits, dots, underscores, or hyphens); add a \`**Spec ID**\` line.`
+        : 'Spec needs an immutable lowercase `Spec ID` (3-128 letters, digits, dots, underscores, or hyphens).' });
       continue;
     }
     if (ids.has(specId)) {
-      issues.push({ code: 'SPR002', path, message: `Spec ID ${specId} is already declared by ${ids.get(specId)}.` });
+      // docguard.spec-ids-from-path#FR-005: a derived ID collides like a declared one, and blocks.
+      issues.push({ code: 'SPR002', path, message: `Spec ID ${specId}${resolved.source === 'path' ? ' (derived from the folder)' : ''} is already declared by ${ids.get(specId)}.` });
       continue;
     }
     ids.set(specId, path);
@@ -693,6 +803,8 @@ export function projectSpecRegistry(projectDir, config = {}, options = {}) {
       });
     specs.push({
       specId,
+      // docguard.spec-ids-from-path#FR-004: serialized only for a derived ID.
+      ...(resolved.source === 'path' ? { idSource: 'path' } : {}),
       path,
       ...control,
       intent: { requirements },
@@ -843,7 +955,7 @@ export function preflightSpec(projectDir, config = {}, draftPath = null) {
   }
   if (!projection.currentExceptDraft) blockers.push({ code: 'SPR001', path: SPEC_REGISTRY_PATH, message: 'Refresh the committed registry before planning a new spec.' });
   const content = readFileSync(absolute, 'utf8');
-  const specId = parseSpecId(content);
+  const specId = resolveSpecId({ projectDir, config, relPath: rel, content }).id;
   if (!specId || !SPEC_ID_RE.test(specId)) blockers.push({ code: 'SPR002', path: rel, message: 'Draft needs a valid immutable Spec ID.' });
   const reused = projection.registry.specs.find(entry => entry.specId === specId && entry.path !== rel);
   if (reused) blockers.push({ code: 'SPR002', path: rel, message: `Spec ID ${specId} already belongs to ${reused.path}.` });

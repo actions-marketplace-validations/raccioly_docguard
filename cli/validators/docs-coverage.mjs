@@ -22,18 +22,17 @@ import { docRolePath, resolveDocRole } from '../shared-doc-roles.mjs';
 import { existsSync, readFileSync, readdirSync, statSync, lstatSync } from 'node:fs';
 import { resolve, join, relative, basename, extname, isAbsolute } from 'node:path';
 import { resolveSourceRoots } from '../shared-source.mjs';
+import { DOCUMENTATION_DIRS, fileKind, holdsOwnGit } from '../shared-file-kind.mjs';
 import { shouldIgnore, walkFiles as sharedWalkFiles, buildIgnoreFilter, mergeIgnoreFile, DEFAULT_IGNORE_DIRS, isDocguardOwnedDir } from '../shared-ignore.mjs';
-import { resolveDocDirs } from '../shared.mjs';
+import { headingsForId, resolveDocDirs } from '../shared.mjs';
+import { acceptedFormsHint, labelContext, LANGUAGE_NOT_SUPPORTED, unsupportedEntry } from '../shared-labels.mjs';
 import { parseJsTs, walk } from '../scanners/js-ast.mjs';
 import { detectIaC, hasInfrastructureHeading, buildIaCWarning } from '../scanners/iac.mjs';
 import { mkFinding, resultFromFindings } from '../findings.mjs';
+import { contractFields } from '../shared-result-contract.mjs';
 
-const IGNORE_DIRS = new Set([
-  'node_modules', '.git', '.next', '.nuxt', 'dist', 'build', 'out',
-  'coverage', '.cache', '__pycache__', '.venv', 'vendor',
-  '.turbo', '.vercel', '.svelte-kit', 'cdk.out', '.claude',
-  'target', '.gradle',
-]);
+// The shared build-output and package-cache set (specs/100-file-kinds), plus the harness folder `.claude`.
+const IGNORE_DIRS = new Set([...DEFAULT_IGNORE_DIRS, '.claude']);
 
 // Dotfiles that are universally common and don't need documentation
 const COMMON_DOTFILES = new Set([
@@ -55,6 +54,8 @@ const COMMON_DOTFILES = new Set([
   // `generate --spec --write`, the doc lock, the retirement archive, the
   // evidence manifest) — docguard.generated-docs-consistency#FR-005.
   '.docguard-specs.json', '.docguard-doc-lock.json', '.docguard-archive.json', '.docguard-evidence.json',
+  // The ratchet file and its exceptions (docguard.ratchet-gate#FR-008): writing them must not change the totals they hold.
+  '.docguard-ratchet.json', '.docguard-ratchet-exceptions.json',
 ]);
 
 // Generated tool artifacts (caches, coverage data, lock-data) that land at the
@@ -78,6 +79,30 @@ function isGeneratedArtifact(name) {
  * @param {object} config - DocGuard config
  * @returns {{ errors: string[], warnings: string[], passed: number, total: number }}
  */
+/**
+ * Whether Docs-Coverage's kind of check belongs to the project. It always does:
+ * every project has configuration, entry points and source directories that its
+ * Markdown should mention, and a project with no documentation yet is told to
+ * write some, not excused.
+ * @implements docguard.strict-by-default#FR-006
+ */
+export function applies() {
+  return { applies: true, evidence: 'every project has configuration files, entry points and source directories that its documentation should mention' };
+}
+
+function coverageContract(projectDir, config, performed, found, documented, notSupported = []) {
+  return contractFields({
+    performed, found, ran: `checked ${performed} configuration file(s), entry point(s), source directorie(s) and README section(s) against the documentation`,
+    decide: applies,
+    empty: () => notSupported.length
+      // The README was read and none of its sections could be judged for the language (spec 104 FR-019).
+      ? { emptyCause: LANGUAGE_NOT_SUPPORTED, note: `Docs-Coverage read README.md and judged none of its sections: ${notSupported[0].reason}.`, howToConfigure: notSupported[0].howToConfigure }
+      : documented
+      ? { emptyCause: 'needs-content', note: 'Docs-Coverage read the project\'s Markdown but found no README.md, no configuration file, no bin entry and no source directory to look for in it.', howToConfigure: 'Write README.md with "## Installation", "## Usage" and "## License" sections; Docs-Coverage checks each of them and every configuration file, bin entry and source directory the project has against the documentation.' }
+      : { emptyCause: 'needs-declaration', note: 'Docs-Coverage found no Markdown documentation (README.md, AGENTS.md, CLAUDE.md, CONTRIBUTING.md, STANDARD.md, docs-canonical/), so it checked nothing against it.', howToConfigure: 'Write README.md with "## Installation", "## Usage" and "## License" sections (`docguard init` creates a documentation set); Docs-Coverage then checks the project\'s configuration files, bin entries and source directories against it.' },
+  });
+}
+
 export function validateDocsCoverage(projectDir, config) {
   const findings = [];
   let passed = 0;
@@ -87,7 +112,7 @@ export function validateDocsCoverage(projectDir, config) {
   const allDocContent = collectDocContent(projectDir, config);
   if (!allDocContent) {
     // Literal legacy shape (no findings key) — tests deepEqual this exact object.
-    return { errors: [], warnings: [], passed: 0, total: 0 };
+    return { errors: [], warnings: [], passed: 0, total: 0, ...coverageContract(projectDir, config, 0, false, false) };
   }
 
   // IaC detection runs once and informs both Check 3 (suppression) and
@@ -119,7 +144,8 @@ export function validateDocsCoverage(projectDir, config) {
   findings.push(...codeConfigChecks.findings);
 
   // ── Check 5: README section completeness (Standard README spec) ──
-  const readmeChecks = checkReadmeSections(projectDir);
+  const labels = labelContext(config);
+  const readmeChecks = checkReadmeSections(projectDir, labels);
   total += readmeChecks.total;
   passed += readmeChecks.passed;
   findings.push(...readmeChecks.findings);
@@ -130,7 +156,13 @@ export function validateDocsCoverage(projectDir, config) {
   passed += iacChecks.passed;
   findings.push(...iacChecks.findings);
 
-  return resultFromFindings(findings, { passed, total });
+  // spec 104: a README section the language cannot be judged for is listed, not counted.
+  const notSupported = readmeChecks.unsupported.length ? [unsupportedEntry('README.md', readmeChecks.unsupported, labels)] : [];
+  return {
+    ...resultFromFindings(findings, { passed, total }),
+    ...coverageContract(projectDir, config, total, findings.length > 0, true, notSupported),
+    ...(notSupported.length ? { unexaminedDocuments: notSupported } : {}),
+  };
 }
 
 // ── Check Functions ─────────────────────────────────────────────────────────
@@ -278,10 +310,15 @@ function checkSourceDirs(projectDir, allDocContent, config = {}, iac = { isIaC: 
       } catch { continue; }
 
       if (IGNORE_DIRS.has(entry) || entry.startsWith('.') || entry === '__tests__' || entry === '__test__') continue;
+      // Another project's checkout is not a directory of this one (specs/100-file-kinds).
+      if (holdsOwnGit(fullPath)) continue;
 
       const relPath = relative(projectDir, fullPath);
       // DocGuard's own doc homes are documentation, not source directories.
       if (isDocguardOwnedDir(projectDir, relPath)) continue;
+      // docguard.field-report-fixes#FR-014: neither is a documentation directory, nor one that holds only
+      // documents and images. A folder with any other file (RAML, a script, code) stays a source directory.
+      if (DOCUMENTATION_DIRS.has(entry.toLowerCase()) || holdsOnlyDocuments(fullPath)) continue;
 
       // Honor user-configured ignore patterns (FR-006 / IR-5).
       // Patterns like `**/cdk.out/**` are written to match files INSIDE the
@@ -316,6 +353,24 @@ function checkSourceDirs(projectDir, allDocContent, config = {}, iac = { isIaC: 
   }
 
   return { findings, passed, total };
+}
+
+/** Documents and assets: a directory that holds only these is not a source directory (FR-014). */
+const DOCUMENT_EXTENSIONS = new Set(['.md', '.mdx', '.markdown', '.txt', '.rst', '.adoc', '.png', '.jpg', '.jpeg', '.gif', '.svg', '.webp', '.pdf', '.drawio']);
+
+/**
+ * True when a directory holds at least one file and every file is a document or an image.
+ * Bounded: it stops at the first other file and after 2,000 files (then the directory counts as source).
+ */
+function holdsOnlyDocuments(dir) {
+  let files = 0;
+  let other = false;
+  sharedWalkFiles(dir, (full) => {
+    if (other) return;
+    files++;
+    if (files > 2000 || !DOCUMENT_EXTENSIONS.has(extname(full).toLowerCase())) other = true;
+  });
+  return files > 0 && !other;
 }
 
 /**
@@ -481,42 +536,52 @@ function checkCodeReferencedConfigs(projectDir, allDocContent, config = {}) {
  * Inspired by Standard README (https://github.com/RichardLitt/standard-readme)
  * and Make a README (https://www.makeareadme.com/).
  */
-function checkReadmeSections(projectDir) {
+/** @implements docguard.document-languages#FR-008 */
+function checkReadmeSections(projectDir, labels = null) {
   const findings = [];
+  const unsupported = [];
   let passed = 0;
   let total = 0;
 
   const readmePath = resolve(projectDir, 'README.md');
-  if (!existsSync(readmePath)) return { findings, passed, total };
+  if (!existsSync(readmePath)) return { findings, passed, total, unsupported };
 
   let content;
-  try { content = readFileSync(readmePath, 'utf-8'); } catch { return { findings, passed, total }; }
+  try { content = readFileSync(readmePath, 'utf-8'); } catch { return { findings, passed, total, unsupported }; }
 
   const lowerContent = content.toLowerCase();
 
   // Required sections — every well-documented project should have these
   const requiredSections = [
-    { name: 'Installation', patterns: ['install', 'getting started', 'setup', 'quickstart', 'quick start'] },
-    { name: 'Usage', patterns: ['usage', 'how to use', 'examples', 'getting started'] },
-    { name: 'License', patterns: ['license', 'licence'] },
+    { name: 'Installation', id: 'installation', patterns: ['install', 'getting started', 'setup', 'quickstart', 'quick start'] },
+    { name: 'Usage', id: 'usage', patterns: ['usage', 'how to use', 'examples', 'getting started'] },
+    { name: 'License', id: 'license', patterns: ['license', 'licence'] },
   ];
 
   // Recommended — count toward score but don't warn
   const recommendedSections = [
-    { name: 'Contributing', patterns: ['contributing', 'contribution', 'how to contribute'] },
+    { name: 'Contributing', id: 'contributing', patterns: ['contributing', 'contribution', 'how to contribute'] },
     { name: 'Description', patterns: ['## what', '## about', '## description', '## overview'] },
   ];
 
+  // spec 104: the English substring test above stays as it is; a marker or an
+  // alias of `docs.language` under a heading says the same thing by id.
+  const localized = section => section.id && headingsForId(content, section.id, labels).length > 0;
+
   for (const section of requiredSections) {
+    if (!section.patterns.some(p => lowerContent.includes(p)) && !localized(section) && labels?.unsupported) {
+      unsupported.push(section.id);
+      continue;
+    }
     total++;
-    if (section.patterns.some(p => lowerContent.includes(p))) {
+    if (section.patterns.some(p => lowerContent.includes(p)) || localized(section)) {
       passed++;
     } else {
       findings.push(mkFinding({
         code: 'DCV005',
         validator: 'docsCoverage',
         severity: 'warn',
-        message: `README.md is missing a "${section.name}" section (Standard README spec)`,
+        message: `README.md is missing a "${section.name}" section (Standard README spec)` + acceptedFormsHint(section.id, labels),
         location: 'README.md',
         suggestion: { kind: 'fix', text: `Add a "${section.name}" section to README.md` },
       }));
@@ -527,13 +592,13 @@ function checkReadmeSections(projectDir) {
   // missing = no-op. Counting missing recommended toward `total` without a
   // corresponding warning would be a silent fail (caught by B-4 nudge).
   for (const section of recommendedSections) {
-    if (section.patterns.some(p => lowerContent.includes(p))) {
+    if (section.patterns.some(p => lowerContent.includes(p)) || localized(section)) {
       total++;
       passed++;
     }
   }
 
-  return { findings, passed, total };
+  return { findings, passed, total, unsupported };
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -579,6 +644,8 @@ function collectDocContent(projectDir, config = {}) {
     for (const entry of entries) {
       if (entry.isSymbolicLink()) continue;
       const path = relative(projectDir, join(dir, entry.name)).split('\\').join('/');
+      // A backup-named document, an archive folder and a nested checkout are not documents of the project (specs/100-file-kinds D6).
+      if (fileKind(path, config, { asDirectory: entry.isDirectory(), root: resolve(projectDir), kinds: ['backup', 'nested-checkout'] }).kind !== 'own') continue;
       if (entry.isDirectory() && !entry.name.startsWith('.')) walkDocs(path);
       else if (entry.isFile() && (/\.md$/i.test(entry.name)
           || (path.startsWith('extensions/') && /\.ya?ml$/i.test(entry.name)))) addDoc(path);

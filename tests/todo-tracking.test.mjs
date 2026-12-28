@@ -5,22 +5,24 @@
  *   exercise the tracking-source matching (ROADMAP / TODO-LOG / similar).
  */
 // @req docguard.adoption-workflow-integrity#FR-015
+import { makeTempDir } from './helpers/temp-dir.mjs';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import { strict as assert } from 'node:assert';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { tmpdir } from 'node:os';
+
 import { fileURLToPath } from 'node:url';
 
 import { validateTodoTracking } from '../cli/validators/todo-tracking.mjs';
 import { CODES } from '../cli/findings.mjs';
 import { loadConfig } from '../cli/config.mjs';
+import { legacyShape } from './helpers/legacy-result.mjs';
 
 describe('Todo-Tracking Validator', () => {
   let tmpDir;
 
   beforeEach(() => {
-    tmpDir = mkdtempSync(join(tmpdir(), 'docguard-test-todo-'));
+    tmpDir = makeTempDir('docguard-test-todo-');
   });
 
   afterEach(() => {
@@ -29,7 +31,7 @@ describe('Todo-Tracking Validator', () => {
 
   it('handles empty project gracefully', () => {
     const result = validateTodoTracking(tmpDir, {});
-    assert.deepEqual(result, { errors: [], warnings: [], passed: 1, total: 1 });
+    assert.deepEqual(legacyShape(result), { errors: [], warnings: [], passed: 1, total: 1 });
   });
 
   it('warns about skipped test without explanation', () => {
@@ -276,7 +278,7 @@ describe('Todo-Tracking — quoted forms are not annotations (spec 073)', () => 
   let tmpDir;
 
   beforeEach(() => {
-    tmpDir = mkdtempSync(join(tmpdir(), 'docguard-test-todo-quoted-'));
+    tmpDir = makeTempDir('docguard-test-todo-quoted-');
   });
 
   afterEach(() => {

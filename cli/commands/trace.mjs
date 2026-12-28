@@ -6,23 +6,13 @@
  * and ISO/IEC/IEEE 29119 traceability requirements.
  */
 
-import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { resolve, join, extname, basename, relative, dirname } from 'node:path';
 import { c } from '../shared.mjs';
 import { detectSpecKit } from '../scanners/speckit.mjs';
 import { scanTestFilesForReferences, collectRequirementIds, resolveRequirementReferences } from '../validators/traceability.mjs';
-import { listCanonicalDocs } from '../shared-ignore.mjs';
+import { listCanonicalDocs, walkFiles } from '../shared-ignore.mjs';
 
-const IGNORE_DIRS = new Set([
-  'node_modules', '.git', '.next', 'dist', 'build', 'coverage',
-  '.cache', '__pycache__', '.venv', 'vendor', '.turbo', '.vercel',
-  '.amplify-hosting', '.serverless',
-]);
-
-const CODE_EXTENSIONS = new Set([
-  '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx',
-  '.py', '.java', '.go', '.rs', '.rb', '.php', '.cs',
-]);
 
 // v0.16-P2: language-aware patterns. The original JS/TS-only sets created
 // false-negative warnings on Python/Rust/Go/Java projects (reported by the
@@ -36,6 +26,7 @@ import { anchorGranularity, traceMatrix } from '../scanners/anchors.mjs';
 import { CSV_COLUMNS, matrixModel, toCsv, toReqif } from '../writers/trace-matrix.mjs';
 import { safeWrite } from '../writers/generate-io.mjs';
 import { readFileSync as readPackageJson } from 'node:fs';
+import { codeExtensionAlternation } from '../shared-languages.mjs';
 
 
 /**
@@ -482,26 +473,12 @@ function outputText(projectName, matrix, canonicalDocs, orphanedDocs) {
 // ── Helpers ────────────────────────────────────────────────────────────────
 
 function scanDir(rootDir, dir, files) {
-  let entries;
-  try {
-    entries = readdirSync(dir);
-  } catch { return; }
-
-  for (const entry of entries) {
-    if (IGNORE_DIRS.has(entry)) continue;
-    if (entry.startsWith('.') && entry !== '.env' && entry !== '.env.example'
-        && entry !== '.gitignore' && !entry.startsWith('.github')) continue;
-
-    const full = join(dir, entry);
-    let stat;
-    try { stat = statSync(full); } catch { continue; }
-
-    if (stat.isDirectory()) {
-      scanDir(rootDir, full, files);
-    } else {
-      files.push(relative(rootDir, full));
-    }
-  }
+  // The shared walker: build output and package caches are skipped by its one list, and a nested checkout is
+  // not this project's files (spec 100). The dot entries below are the ones a trace reads on purpose.
+  walkFiles(dir, (full) => { files.push(relative(rootDir, full)); }, {
+    root: rootDir,
+    keepDot: entry => entry === '.env' || entry === '.env.example' || entry === '.gitignore' || entry.startsWith('.github'),
+  });
 }
 
 // ── Per-feature spec adherence (trace --features) ───────────────────────────
@@ -546,7 +523,8 @@ const FEATURE_REQ_RE = /\b(?:FR|SC)-\d{2,4}\b/g;
 
 // Path-token heuristic mirrored from cli/scanners/semantic-claims.mjs
 // CITED_CODE_RE: a backticked or bare path-like token with a code extension.
-const TASK_PATH_RE = /`?([\w./-]+\.(?:ts|tsx|js|mjs|cjs|jsx|py|go|rs|java|kt|rb|php|sql|yaml|yml|json))`?/g;
+// One language list for every scanner (specs/107-language-registry): code plus the data formats a task names.
+const TASK_PATH_RE = new RegExp(`\`?([\\w./-]+\\.(?:${codeExtensionAlternation(['.sql', '.yaml', '.yml', '.json'])}))\`?`, 'g');
 
 // 20-char bar mirrored from cli/commands/score.mjs renderBar (not exported
 // there; score.mjs is display-conventions-only for this feature).
@@ -708,7 +686,7 @@ export function runTraceFeatures(projectDir, config, flags) {
     console.log(`${c.dim}   Scoring per-feature spec adherence (spec-kit)...${c.reset}\n`);
   }
 
-  const speckit = detectSpecKit(projectDir);
+  const speckit = detectSpecKit(projectDir, config);
   if (!speckit.detected || speckit.specs.length === 0) {
     // Same empty-state contract as trace --reverse: JSON stays parseable with
     // an `error` field; text gets an actionable pointer.

@@ -10,10 +10,9 @@
  */
 
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { join, extname, basename } from 'node:path';
+import { basename } from 'node:path';
 import { c } from '../shared.mjs';
-import { walkFiles as sharedWalkFiles } from '../shared-ignore.mjs';
-import { collectEnvVars, describeLanguageCounts, grepEnvUsage } from '../shared-source.mjs';
+import { collectEnvVars, describeLanguageCounts, grepEnvUsage, SYSTEM_ENV_VARS } from '../shared-source.mjs';
 import { detectCodeTechnologyEvidence } from '../scanners/tech-stack.mjs';
 import { resolveDocRole } from '../shared-doc-roles.mjs';
 import { parseApiReferenceDoc, compareEndpoints } from '../scanners/api-doc.mjs';
@@ -21,17 +20,6 @@ import { resolveApiSurface } from '../validators/api-surface.mjs';
 import { collectCodeTests, documentedTestRegex, extractDocumentedTests, diffTechStack as guardDiffTechStack } from '../validators/docs-diff.mjs';
 import { scanSchemasDeep } from '../scanners/schemas.mjs';
 import { detectDocTools } from '../scanners/doc-tools.mjs';
-
-const IGNORE_DIRS = new Set([
-  'node_modules', '.git', '.next', 'dist', 'build',
-  'coverage', '.cache', '__pycache__', '.venv', 'vendor',
-  'docs-canonical', 'docs-implementation', 'templates',
-]);
-
-const CODE_EXTENSIONS = new Set([
-  '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx',
-  '.py', '.java', '.go', '.rs', '.rb', '.php',
-]);
 
 export function runDiff(projectDir, config, flags) {
   // v0.16-P1: headless mode for JSON output (matches guard/score/trace fix).
@@ -114,6 +102,30 @@ export function runDiff(projectDir, config, flags) {
 }
 
 // ── Diff Functions ─────────────────────────────────────────────────────────
+
+/**
+ * Compute an accuracy score for a single domain. Returns:
+ *   { matched, total, accuracy: 0..100, onlyInDocs, onlyInCode }
+ * `null` when the domain isn't applicable (e.g. no API-REFERENCE.md).
+ * Shared by `memory` and `score --dora`, so both read one definition of a match.
+ */
+export function domainAccuracy(d) {
+  if (!d) return null;
+  const matched = (d.matched || []).length;
+  const onlyDocs = (d.onlyInDocs || []).length;
+  const onlyCode = (d.onlyInCode || []).length;
+  const total = matched + onlyDocs + onlyCode;
+  if (total === 0) return null;
+  return {
+    title: d.title,
+    icon: d.icon,
+    matched,
+    onlyInDocs: d.onlyInDocs || [],
+    onlyInCode: d.onlyInCode || [],
+    total,
+    accuracy: Math.round((matched / total) * 100),
+  };
+}
 
 export function diffRoutes(dir, config = {}) {
   // Documented surface: prefer the API reference, fall back to the
@@ -259,22 +271,8 @@ export function diffEntities(dir, config = {}) {
 // Rule of thumb for inclusion: would a sane Node/Python/Go app ever
 // `process.env.X` this name and treat it as app config? If yes → NOT a
 // system var. PATH/HOME/SHELL/TERM never satisfy that bar.
-const SYSTEM_ENV_VARS = new Set([
-  // POSIX shell / OS
-  'PATH', 'HOME', 'USER', 'USERNAME', 'SHELL', 'PWD', 'OLDPWD',
-  'TMPDIR', 'TEMP', 'TMP',
-  // Locale
-  'LANG', 'LC_ALL', 'LC_CTYPE', 'LC_MESSAGES', 'TZ',
-  // Terminal / interactive
-  'EDITOR', 'VISUAL', 'PAGER', 'TERM', 'COLORTERM',
-  // SSH / Display
-  'DISPLAY', 'SSH_AUTH_SOCK', 'SSH_CONNECTION', 'SSH_TTY',
-  // XDG base directory spec
-  'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR',
-  // NOTE: NODE_ENV / CI / GITHUB_* used to be here. Removed in v0.17.1
-  // because apps DO read them as app config (e.g. NODE_ENV=production
-  // gates branching in nearly every Node.js app).
-]);
+// The list lives in shared-source.mjs, shared with the Environment validator
+// (docguard.native-trial-fixes#FR-002).
 
 export function diffEnvVars(dir, config = {}) {
   const envDocPath = resolveDocRole(dir, config, 'environment');
@@ -298,7 +296,8 @@ export function diffEnvVars(dir, config = {}) {
   // in code — the same set generate and generate --plan document
   // (docguard.generated-docs-consistency#FR-008).
   const used = grepEnvUsage(dir, config);
-  const codeVars = new Set(collectEnvVars(dir, config, used).map(v => v.name));
+  // System variables are skipped on the code side too (docguard.native-trial-fixes#FR-002).
+  const codeVars = new Set(collectEnvVars(dir, config, used).map(v => v.name).filter(name => !SYSTEM_ENV_VARS.has(name)));
   // A language with no env patterns makes "documented but not found in code"
   // weak evidence: say which files were not read, as the Environment validator
   // does (docguard.fallback-language-coverage#FR-004).
@@ -378,16 +377,4 @@ function diffTests(dir, config = {}) {
     onlyInCode: codeArr.filter(c => !docMatchers.some(m => matches(m, c))),
     matched: docMatchers.filter(m => codeArr.some(c => matches(m, c))).map(m => m.original),
   };
-}
-
-// ── Utilities ──────────────────────────────────────────────────────────────
-
-// v0.29 consolidation: traversal delegates to the shared canonical walker
-// (this copy was hiding in commands/, missed by the first validator sweep).
-function getFilesRecursive(dir) {
-  const results = [];
-  sharedWalkFiles(dir, (fullPath) => {
-    if (CODE_EXTENSIONS.has(extname(fullPath))) results.push(fullPath);
-  }, { ignoreDirs: IGNORE_DIRS });
-  return results;
 }

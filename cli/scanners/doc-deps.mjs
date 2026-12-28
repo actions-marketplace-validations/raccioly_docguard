@@ -26,15 +26,16 @@
  * @implements docguard.doc-dependency-lock#FR-008
  */
 
-import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { extname, resolve, sep } from 'node:path';
 import { buildIgnoreFilter, globMatch, listCanonicalDocs, loadDocguardIgnore, relPosix, walkFiles } from '../shared-ignore.mjs';
-import { fileContentAtRev, listTrackedFiles } from '../shared-git.mjs';
+import { fileContentAtRev, listTrackedFiles, runGit } from '../shared-git.mjs';
 import { inspectSections } from '../writers/sections.mjs';
 import { findJsSymbol, normalizeJsV0, sha256 } from './fingerprint.mjs';
 import { parseJsTs } from './js-ast.mjs';
 import { pythonBatch, pythonVersion } from './py-anchors.mjs';
+import { rootAgentDocs } from '../shared-agent-instructions.mjs';
+import { resolveStatePath } from '../shared-state-paths.mjs';
 
 export const DOC_LOCK_PATH = '.docguard-doc-lock.json';
 export const DOC_LOCK_SCHEMA_VERSION = 1;
@@ -74,7 +75,9 @@ export function coveredSections(content) {
 export function candidateDocs(projectDir, config = {}) {
   const out = new Map();
   for (const { rel } of listCanonicalDocs(projectDir, { config })) out.set(rel, true);
-  for (const rel of ['README.md', 'AGENTS.md']) if (existsSync(resolve(projectDir, rel))) out.set(rel, true);
+  if (existsSync(resolve(projectDir, 'README.md'))) out.set('README.md', true);
+  // docguard.agent-instruction-role#FR-002: the role's root-level documents.
+  for (const rel of rootAgentDocs(projectDir, config)) out.set(rel, true);
   return [...out.keys()].sort();
 }
 
@@ -237,12 +240,12 @@ export function serializeLock(lock) {
 
 /** @returns {{ exists: boolean, lock: object|null, error: string|null }} */
 export function readLock(projectDir) {
-  const p = resolve(projectDir, DOC_LOCK_PATH);
-  if (!existsSync(p)) return { exists: false, lock: { schemaVersion: DOC_LOCK_SCHEMA_VERSION, sections: {} }, error: null };
+  const { abs: p, rel, exists } = resolveStatePath(projectDir, 'docLock');
+  if (!exists) return { exists: false, lock: { schemaVersion: DOC_LOCK_SCHEMA_VERSION, sections: {} }, error: null };
   let lock;
-  try { lock = JSON.parse(readFileSync(p, 'utf8')); } catch (e) { return { exists: true, lock: null, error: `${DOC_LOCK_PATH} is not valid JSON: ${e.message}` }; }
+  try { lock = JSON.parse(readFileSync(p, 'utf8')); } catch (e) { return { exists: true, lock: null, error: `${rel} is not valid JSON: ${e.message}` }; }
   const problem = lockProblem(lock);
-  return problem ? { exists: true, lock: null, error: `${DOC_LOCK_PATH}: ${problem}` } : { exists: true, lock, error: null };
+  return problem ? { exists: true, lock: null, error: `${rel}: ${problem}` } : { exists: true, lock, error: null };
 }
 
 function lockProblem(lock) {
@@ -268,7 +271,8 @@ function lockProblem(lock) {
 
 export function revisionResolves(projectDir, revision) {
   if (!REVISION_RE.test(revision || '')) return false;
-  try { execFileSync('git', ['cat-file', '-e', `${revision}^{commit}`], { cwd: projectDir, stdio: 'ignore' }); return true; } catch { return false; }
+  const r = runGit(projectDir, ['cat-file', '-e', `${revision}^{commit}`], { operation: 'git cat-file (doc lock revision)', stdio: 'ignore' });
+  return r.status === 0 && !r.error;
 }
 
 /**

@@ -16,7 +16,7 @@ Calculate your project's Canonical-Driven Development maturity score (0-100) acr
 ## Running DocGuard
 
 Run `docguard` from PATH when it is installed. Otherwise run
-`npx --yes docguard-cli@0.45.1`, the release these instructions ship with, in its
+`npx --yes docguard-cli@0.55.0`, the release these instructions ship with, in its
 place. Every `docguard …` command below means one of the two.
 
 ## User Input
@@ -47,10 +47,12 @@ docguard score $ARGUMENTS
 
 | Score | Grade | Status |
 |-------|-------|--------|
-| 90-100 | A | Strong CDD compliance |
-| 75-89 | B | Good, some gaps |
-| 50-74 | C | Needs work |
-| < 50 | D | Significant gaps |
+| 95-100 | A+ | Exemplary CDD compliance |
+| 80-94 | A | Strong CDD compliance |
+| 65-79 | B | Good, some gaps |
+| 50-64 | C | Needs work |
+| 30-49 | D | Significant gaps |
+| 0-29 | F | Documentation infrastructure missing |
 
 ## Flags
 

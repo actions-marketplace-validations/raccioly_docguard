@@ -39,6 +39,7 @@ import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { resolve, join, relative, basename, extname, dirname } from 'node:path';
 import { resolveSourceRoots, readScannable, tierFor, summarizeTiers, collectPackageJsons, pagesOutputDir } from '../shared-source.mjs';
 import { shouldIgnore, relPosix, isNonProductPath, isIgnoredDirEntry } from '../shared-ignore.mjs';
+import { holdsOwnGit } from '../shared-file-kind.mjs';
 import { extractJsRouteCalls, extractJsRouteObjects, extractJsMountsAndImports, importedStaticStrings, nextRouteHandlers, isAuthMiddlewareName, AUTH_CHECK_RE, matchingBracket } from './js-ast.mjs';
 import { createAliasResolver } from './ts-paths.mjs';
 import { scanPythonWebRoutes } from './python-routes.mjs';
@@ -137,7 +138,7 @@ export function scanRoutesDeep(dir, stack, docTools, opts = {}) {
     patternScan('Cloudflare Pages', ['cloudflare-pages', 'hono', 'itty-router'], scanPagesRoutes);
   }
   // Koa routers compose prefixes across files like Hono's, so the router
-  // reader reads them (docguard.js-route-shapes#FR-001; labelled Koa since
+  // reader reads them (docguard.js-route-shapes#FR-001; labeled Koa since
   // docguard.docs-verification-findings#FR-001).
   if (framework.includes('Koa')) {
     patternScan('Koa', ['koa'], scanKoaRouterRoutes);
@@ -182,7 +183,7 @@ export function scanRoutesDeep(dir, stack, docTools, opts = {}) {
     limitations = py.limitations || null;
     // A route the Python reader could not read (a path that does not
     // evaluate, an include it cannot follow) is a coverage gap like any
-    // other reader's: it joins `unresolved`, labelled with its framework, so
+    // other reader's: it joins `unresolved`, labeled with its framework, so
     // the API-surface check counts and locates it
     // (docguard.coverage-followups#FR-004).
     const asgiName = named('FastAPI', 'Flask', 'Starlette') || 'Python';
@@ -286,20 +287,11 @@ function scanNextJsRoutes(dir) {
       const content = readFileSafe(filePath);
       if (!content) return;
 
-      // Path from directory structure. The HTTP base in Next.js App Router is
-      // `/api/...` — Next strips everything up to and including the `app/`
-      // segment. Compute the relative path from the directory ABOVE `api/`
-      // so both `app/api` (no src layout) and `src/app/api` (src layout)
-      // produce `/api/<segments>`. Previously `appDir.split('/')[0]` stripped
-      // only `src/` for the src layout, leaking `app/` into the emitted path.
       const apiBase = appDir.slice(0, appDir.lastIndexOf('/'));
       const apiPath = appRouterPath(relative(resolve(dir, apiBase), dirname(filePath)));
 
-      // Extract exported HTTP methods. Each handler is judged by its own body
-      // (AST), or by its own export's text when the file does not parse, plus
-      // a `middleware` file whose matcher covers the path
-      // (docguard.js-ts-extraction#FR-002).
       const handlers = nextRouteHandlers(content, filePath);
+      const fileLabel = relative(dir, filePath);
       const methods = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS'];
       for (const method of methods) {
         // Match: export async function GET, export function GET, export const GET
@@ -315,7 +307,7 @@ function scanNextJsRoutes(dir) {
               method,
               path: apiPath,
               handler: method,
-              file: relative(dir, filePath),
+              file: fileLabel,
               line: viaAst?.line ?? (match ? lineAt(content, match.index) : null),
               source: 'nextjs-app-router',
               auth: (viaAst ? viaAst.auth : exportSegmentAuth(content, match.index)) || middlewareAuth(apiPath),
@@ -439,6 +431,7 @@ function scanExpressRoutes(dir, roots = null, unresolved = null) {
   const routes = [];
   for (const { content, filePath, fileLabel } of files) {
     const mounts = mountMap.get(filePath) || [];
+    const ast = extractJsRouteCalls(content, filePath, mountMap.importedConstants?.get(filePath));
     const emit = (r) => {
       const matching = mounts.filter(m => m.receiver === null || m.receiver === r.receiver);
       const applicable = matching.filter(m => !m.omitted);
@@ -464,7 +457,6 @@ function scanExpressRoutes(dir, roots = null, unresolved = null) {
         }, target.insensitive));
       }
     };
-    const ast = extractJsRouteCalls(content, filePath, mountMap.importedConstants?.get(filePath));
     if (ast) {
       for (const r of ast) emit({ ...r, receiver: r.receiver ?? null });
       recordUnresolvedPaths(unresolved, 'Express', fileLabel, ast.unresolved);
@@ -860,6 +852,8 @@ function scanFastifyRoutes(dir, roots = null, unresolved = null) {
   }
   const importedConstants = importedConstantsByFile(found, metadata, createAliasResolver(dir));
   for (const { filePath, fileLabel, content } of found) {
+    const calls = extractJsRouteCalls(content, filePath, importedConstants.get(filePath));
+    const objs = extractJsRouteObjects(content, filePath);
     const emit = (method, path, index, auth, line) => routes.push({
       method: method.toUpperCase(),
       path,
@@ -875,8 +869,6 @@ function scanFastifyRoutes(dir, roots = null, unresolved = null) {
     // object form (fastify.route({ method, url })) the regex never matched.
     // Both return null only on parse failure → regex fallback. Auth is the
     // route's own evidence (docguard.js-ts-extraction#FR-002).
-    const calls = extractJsRouteCalls(content, filePath, importedConstants.get(filePath));
-    const objs = extractJsRouteObjects(content, filePath);
     if (calls || objs) {
       for (const r of calls || []) emit(r.method, r.path, r.start, r.auth, r.line);
       for (const r of objs || []) emit(r.method, r.path, r.start, r.auth, r.line);
@@ -1100,7 +1092,7 @@ function scanRustWebRoutes(dir, ctx) {
     if (content) sources.push({ file: relPosix(dir, filePath), content });
   }
   // Actix, Axum and Rocket builders (docguard.real-project-route-gaps#FR-001,
-  // FR-002): what the reader recognised but could not place joins
+  // FR-002): what the reader recognized but could not place joins
   // `scan.unresolved` (FR-005).
   const builder = extractRustBuilderRoutes(sources);
   for (const r of builder) routes.push({ ...r, description: '', ...tierFor(resolve(dir, r.file), null) });
@@ -1175,7 +1167,7 @@ function walkRouteDirs(dir, callback) {
       if (isIgnoredDirEntry(entry.name, entries) || entry.name.startsWith('.')) continue;
       const fullPath = join(dir, entry.name);
       if (entry.isDirectory()) {
-        walkRouteDirs(fullPath, callback);
+        if (!holdsOwnGit(fullPath)) walkRouteDirs(fullPath, callback); // a nested checkout is another project's (specs/100-file-kinds)
       } else if (entry.isFile()) {
         callback(fullPath);
       }
@@ -1214,7 +1206,7 @@ export function findRouteFiles(dir, pattern, { maxFiles = ROUTE_SCAN_MAX_FILES, 
       // Build output, including a .NET `bin/` (docguard.coverage-followups#FR-002).
       if (isIgnoredDirEntry(entry.name, entries) || entry.name.startsWith('.')) continue;
       const fullPath = join(d, entry.name);
-      if (entry.isDirectory()) walk(fullPath, depth + 1);
+      if (entry.isDirectory()) { if (!holdsOwnGit(fullPath)) walk(fullPath, depth + 1); }
       else if (entry.isFile() && pattern.test(entry.name)) {
         if (results.length >= maxFiles) { truncated = true; return; }
         results.push(fullPath);

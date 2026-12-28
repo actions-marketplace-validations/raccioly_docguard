@@ -25,6 +25,7 @@
  * @implements docguard.spec-kit-artifact-coverage#FR-006
  */
 
+import { underSpecRoot } from '../shared-spec-roots.mjs';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { resolve, join, relative, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,6 +37,25 @@ import { walkFiles, countGlobFiles } from '../shared-ignore.mjs';
 import { findTestFiles, countDeclaredTestCases } from '../shared-test-cases.mjs';
 import { mkFinding, resultFromFindings } from '../findings.mjs';
 import { findConstitution } from '../scanners/speckit.mjs';
+import { contractFields } from '../shared-result-contract.mjs';
+import { LANGUAGE_NOT_SUPPORTED, unreadEntry } from '../shared-labels.mjs';
+import { nonEnglishDocument } from '../shared-doc-language.mjs';
+import { sample } from '../shared-project-evidence.mjs';
+
+/**
+ * Does this kind of check belong to the project? It does when the project's
+ * documents state a number it can compare: a count of checks, validators or
+ * tests bound to DocGuard or to the project's own suite, a count of a collection
+ * the project declared (`collections`), or a runtime-dependency claim. A project
+ * whose documents state none has nothing of this kind; a declared collection
+ * whose glob matches no file, while a document counts it, is a layout it does not read.
+ *
+ * @implements docguard.strict-by-default#FR-006
+ */
+export function applies(projectDir, config = {}, guardResults) {
+  const run = validateMetricsConsistency(projectDir, config, guardResults);
+  return { applies: run.applies.applies, evidence: run.applies.evidence };
+}
 
 /**
  * Validate metrics consistency across documentation.
@@ -72,7 +92,7 @@ export function validateMetricsConsistency(projectDir, config, guardResults) {
 
   // Test count — declared test CASES, a lower bound of what the runner reports
   // (see shared-test-cases.mjs). A project with test files but zero declared
-  // cases (unrecognised framework) asserts nothing rather than "0".
+  // cases (unrecognized framework) asserts nothing rather than "0".
   const testFiles = findTestFiles(projectDir);
   let testCases = null;
   if (testFiles.length > 0) {
@@ -87,22 +107,35 @@ export function validateMetricsConsistency(projectDir, config, guardResults) {
 
   // ── Scan markdown files for hardcoded numbers ──
   const isIgnored = loadIgnorePatterns(projectDir);
-  const mdFiles = findMarkdownFiles(projectDir, config);
+  // spec 104 FR-022: every count pattern reads English nouns ("checks", "validators", "runtime dependencies"),
+  // so a document in another language is listed with `language-not-supported`, never read and never passed
+  // silently. A changelog and an ignored file are not read in any language, so they are not listed. Without
+  // `docs.language` this partition is empty and the scan is unchanged.
+  const unread = [];
+  const mdFiles = findMarkdownFiles(projectDir, config).filter(file => {
+    const rel = relative(projectDir, file).replace(/\\/g, '/');
+    const language = nonEnglishDocument(config, rel);
+    if (!language || rel.toLowerCase().includes('changelog') || isIgnored(rel)) return true;
+    unread.push(unreadEntry(rel, language, 'documented counts'));
+    return false;
+  });
   // Patterns must match standalone number references, not ratio-style "8/8 checks".
   // `requireBind`: built-in DocGuard meta-counts (checks/validators) describe a
   // generic noun, so they only fire when the line is bound to "docguard" (Bug #2).
   // `subject`: human phrasing for the warning. `actualSource`: records WHAT the
   // actual count describes so the fix applier can confirm both sides are the same
   // subject before overwriting.
+  // Every count may carry thousands separators ("1,183 checks"). COUNT_START
+  // keeps "1,183" from matching as "183", and an identifier or ratio
+  // ("FR365", "#365", "v3.65", "8/8") from matching at all.
   const patterns = [
-    { key: 'checks', regex: /(?<!\d\/)\b(\d{2,})\s+(?:automated\s+)?checks?\b/gi, label: 'checks', requireBind: true, subject: "DocGuard's own", actualSource: 'docguard.guard.checks' },
-    { key: 'validators', regex: /(?<!\d\/)\b(\d{2,})\s+validators?\b/gi, label: 'validators', requireBind: true, subject: "DocGuard's shipped", actualSource: 'docguard.package.validators' },
+    { key: 'checks', regex: new RegExp(`${COUNT_START}(\\d{1,3}(?:,\\d{3})+|\\d{2,})\\s+(?:automated\\s+)?checks?\\b`, 'gi'), label: 'checks', requireBind: true, subject: "DocGuard's own", actualSource: 'docguard.guard.checks' },
+    { key: 'validators', regex: new RegExp(`${COUNT_START}(\\d{1,3}(?:,\\d{3})+|\\d{2,})\\s+validators?\\b`, 'gi'), label: 'validators', requireBind: true, subject: "DocGuard's shipped", actualSource: 'docguard.package.validators' },
     // "N tests" is the project's OWN suite, so the binding is test-suite
-    // vocabulary on the line (isTestSuiteBound), not the word "docguard". The
-    // number may carry thousands separators ("1,733 tests"); the digit
-    // alternation and the lookbehind keep "1,733" from matching as "733".
+    // vocabulary on the line (isTestSuiteBound), not the word "docguard".
+    // "20 test files" counts files, not cases, so it is not this metric.
     // lowerBound: drift only when the doc's number is BELOW the declared count.
-    { key: 'tests', regex: /(?<![\d,])(\d{1,3}(?:,\d{3})+|\d{2,})\s+tests?\b/gi, label: 'tests', bind: isWholeSuiteClaim, fileScope: isSuiteClaimFile, lowerBound: true, actualSource: 'docguard.project.testCases' },
+    { key: 'tests', regex: new RegExp(`${COUNT_START}(\\d{1,3}(?:,\\d{3})+|\\d{2,})\\s+tests?\\b${NOT_A_CASE_COUNT}`, 'gi'), label: 'tests', bind: isWholeSuiteClaim, fileScope: isSuiteClaimFile, lowerBound: true, actualSource: 'docguard.project.testCases' },
   ];
 
   // v0.29 (field report #6): project-declared collections. `config.collections`
@@ -114,12 +147,14 @@ export function validateMetricsConsistency(projectDir, config, guardResults) {
   // an unresolved glob (0 matches) never asserts "0", so a misconfigured pattern
   // can't manufacture a false drift. Reserved nouns keep the built-in count.
   const RESERVED = new Set(['checks', 'validators', 'tests']);
+  const unresolved = []; // declared collections whose glob matched no file: counted claims about them are not compared
   const escapeRegExp = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); // noun stems, not globs
   const collections = (config && config.collections && typeof config.collections === 'object') ? config.collections : {};
   for (const [noun, glob] of Object.entries(collections)) {
     const key = String(noun).toLowerCase();
     if (RESERVED.has(key) || typeof glob !== 'string' || !glob.trim()) continue;
     const count = countGlobFiles(projectDir, glob);
+    if (count <= 0) unresolved.push({ noun: String(noun), glob, regex: new RegExp(`${COUNT_START}(\\d{1,3}(?:,\\d{3})+|\\d+)\\s+${escapeRegExp(String(noun).replace(/s$/i, ''))}s?\\b`, 'i') });
     // <= 0 covers BOTH "unresolved/empty glob" (0) and "walk incomplete" (-1,
     // e.g. permission-denied subtree). Either way: never assert a count we
     // can't stand behind — a partial count auto-"fixing" a correct doc number
@@ -129,7 +164,7 @@ export function validateMetricsConsistency(projectDir, config, guardResults) {
     const stem = escapeRegExp(String(noun).replace(/s$/i, ''));
     patterns.push({
       key,
-      regex: new RegExp(`(?<!\\d\\/)\\b(\\d+)\\s+${stem}s?\\b`, 'gi'),
+      regex: new RegExp(`${COUNT_START}(\\d{1,3}(?:,\\d{3})+|\\d+)\\s+${stem}s?\\b`, 'gi'),
       label: String(noun),
       requireBind: false,
       isCollection: true,
@@ -230,7 +265,7 @@ export function validateMetricsConsistency(projectDir, config, guardResults) {
             severity: 'warn',
             confidence: safeToRewrite ? 'high' : 'low',
             reportable: !safeToRewrite,
-            message: `${relPath} says "${found} ${label}" but ${phrase}. ${safeToRewrite
+            message: `${relPath} says "${occurrences.text} ${label}" but ${phrase}. ${safeToRewrite
               ? 'Fix with `docguard fix --write`'
               : 'Review manually because the same count also appears in historical context'}`,
             location: relPath,
@@ -262,13 +297,64 @@ export function validateMetricsConsistency(projectDir, config, guardResults) {
     }
   }
 
+  // docguard.documented-quantities#FR-002 to FR-004: the Node.js minimum and command durations.
+  const quantities = checkQuantityClaims(projectDir, mdFiles, isIgnored, config);
+  findings.push(...quantities.findings);
+  passed += quantities.passed;
+  total += quantities.total;
+
   const deps = checkDependencyClaims(projectDir, mdFiles, isIgnored);
   findings.push(...deps.findings);
   passed += deps.passed;
   total += deps.total;
 
-  return { ...resultFromFindings(findings, { passed, total }), fixes };
+  const decide = () => {
+    // Only an empty result pays for the second read.
+    const counted = [];
+    if (unresolved.length) {
+      for (const mdFile of mdFiles) {
+        const rel = relative(projectDir, mdFile);
+        if (rel.toLowerCase().includes('changelog') || isIgnored(rel)) continue;
+        let content;
+        try { content = readFileSync(mdFile, 'utf-8'); } catch { continue; }
+        for (const u of unresolved) if (u.regex.test(content) && !counted.includes(u)) counted.push(u);
+      }
+    }
+    if (counted.length) return { applies: true, kind: 'unresolved', collections: counted, evidence: `a document counts ${sample(counted.map(u => u.noun))}, but the glob declared for ${counted.length === 1 ? 'it' : 'them'} matches no file` };
+    if (unread.length) return { applies: true, kind: 'language', evidence: `${unread.length} document(s) not read for counts because of their language, for example ${unread[0].path}` };
+    return { applies: false, kind: 'none', evidence: `${mdFiles.length} document(s) scanned, none states a count of DocGuard's checks or validators, of the project's tests, of a declared collection, or of runtime dependencies` };
+  };
+  return {
+    ...resultFromFindings(findings, { passed, total }), fixes,
+    ...(unread.length ? { unexaminedDocuments: unread } : {}),
+    ...contractFields({
+      performed: total,
+      found: findings.length > 0,
+      ran: `${total} documented count(s) compared with the code`,
+      decide,
+      empty: d => (d.kind === 'language'
+        ? { emptyCause: LANGUAGE_NOT_SUPPORTED, note: `Metrics-Consistency read no document for counts: ${unread[0].reason}.`, howToConfigure: unread[0].howToConfigure }
+        : d.applies
+        ? { emptyCause: 'needs-content', note: `Metrics-Consistency read a count it could not compare: ${d.evidence}.`, howToConfigure: `The "collections" entry for ${d.collections.map(u => `${u.noun} (${u.glob})`).join(', ')} in .docguard.json matches no file, so the count a document states is not compared. Point the glob at the files you count (it is relative to the project root), or remove the entry.` }
+        : { emptyCause: 'nothing-of-this-kind', note: `Metrics-Consistency found no documented count to compare: ${d.evidence}.`, howToConfigure: 'Nothing to configure unless the documents state a count: Metrics-Consistency compares "N checks" and "N validators" bound to DocGuard, "N tests" about the project\'s own suite, "N <noun>" for a noun declared under `collections` in .docguard.json (`{ "extractors": "src/extractors/*.js" }`), and runtime-dependency claims.' }),
+    }),
+  };
 }
+
+/**
+ * Where a documented count may start: not after a word character, a digit
+ * group separator, a decimal point, `#`, `-` or `/`. "FR365 tests", "FR-365",
+ * "#365", "v3.65" and the "183" of "1,183" are not counts, and "8/8 checks" is
+ * a ratio (docguard.consumer-report-precision#FR-001, FR-002).
+ */
+const COUNT_START = '(?<![\\w,.#/-])';
+
+/**
+ * "N tests" followed by one of these nouns counts something other than test
+ * cases ("20 test files", "3 test suites"); "20 test cases" still counts
+ * (docguard.consumer-report-precision#FR-003).
+ */
+const NOT_A_CASE_COUNT = '(?!\\s+(?:files?|suites?|modules?|runs?|directories|dirs?|folders?|scripts?|fixtures?|helpers?|jobs?|packages?)\\b)';
 
 const NUMBER_WORDS = { zero: 0, no: 0, none: 0, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10 };
 // Qualified wording only: "no dependencies between validators" is about
@@ -294,6 +380,189 @@ function runtimeDependencyCount(projectDir) {
  * An escalation with no mechanical fix: the reader decides whether the prose
  * or the manifest is wrong (a dependency may have been added by mistake).
  */
+/** Seconds in one unit of a written duration. */
+const UNIT_SECONDS = { ms: 0.001, millisecond: 0.001, milliseconds: 0.001, s: 1, sec: 1, secs: 1, second: 1, seconds: 1, min: 60, mins: 60, minute: 60, minutes: 60, h: 3600, hr: 3600, hrs: 3600, hour: 3600, hours: 3600 };
+const DURATION = /(?<![\w.$])((?:~|about |around |roughly )?(\d+(?:\.\d+)?)\s?(milliseconds?|ms|seconds?|secs?|sec|s|minutes?|mins?|min|hours?|hrs?|hr|h))(?![\w'’-])(?!\s+of\b)/i;
+// npm test | npm t | npm run x | pnpm [run] x | yarn [run] x | bun run x
+const SCRIPT_CALL = /(?<![\w-])(?:npm\s+(?:run(?:-script)?\s+([\w:.-]+)|(test|t)\b)|pnpm\s+(?:run\s+)?([\w:.-]+)|yarn\s+(?:run\s+)?([\w:.-]+)|bun\s+run\s+([\w:.-]+))/;
+const NODE_MINIMUM = /\bNode(?:\.js)?\s*(?:(?:≥|>=)\s*v?(\d{1,2})|v?(\d{1,2})(?:\.\d+)*\s*(?:\+|or\s+(?:later|newer|higher|above)))/i;
+
+/** The package script a command line runs, or null. */
+function scriptCalled(text, scripts) {
+  const m = SCRIPT_CALL.exec(text);
+  if (!m) return null;
+  const name = m[1] || (m[2] ? 'test' : null) || m[3] || m[4] || m[5];
+  return name && Object.hasOwn(scripts, name) ? { name, text: m[0] } : null;
+}
+
+/**
+ * The budget CI gives each package script, from `.github/workflows/*.yml`: the smallest of a
+ * `*_BUDGET`/`*_TIMEOUT`/`*_CEILING` env var with a unit suffix on the step, job or workflow, and the
+ * step's or job's `timeout-minutes`. Line-based, for the plain shapes workflows use.
+ * @returns {Map<string, { seconds: number, source: string, file: string }>}
+ */
+function ciBudgets(projectDir, scripts) {
+  const budgets = new Map();
+  const dir = resolve(projectDir, '.github', 'workflows');
+  let files = [];
+  try { files = readdirSync(dir).filter(f => /\.ya?ml$/.test(f)); } catch { return budgets; }
+  const envBudget = (key, value) => {
+    const m = /(?:BUDGET|TIMEOUT|CEILING)_(MS|S|SEC|SECONDS|MIN|MINUTES)$/i.exec(key);
+    const n = Number(String(value).replace(/["']/g, ''));
+    if (!m || !Number.isFinite(n) || n <= 0) return null;
+    const unit = m[1].toUpperCase();
+    return { seconds: unit === 'MS' ? n / 1000 : unit.startsWith('MIN') ? n * 60 : n, source: `${key}: ${String(value).replace(/["']/g, '')}`, explicit: true };
+  };
+  for (const file of files) {
+    let lines;
+    try { lines = readFileSync(join(dir, file), 'utf8').split('\n'); } catch { continue; }
+    const rel = `.github/workflows/${file}`;
+    let workflowEnv = [], job = null, step = null, envTarget = null, envIndent = -1, runIndent = -1;
+    const flushStep = () => {
+      if (!step || !job) return;
+      for (const call of step.calls) {
+        const limits = [...step.env, ...job.env, ...workflowEnv, ...(step.timeout ? [step.timeout] : []), ...(job.timeout ? [job.timeout] : [])];
+        if (!limits.length) continue;
+        const best = limits.reduce((a, b) => (b.seconds < a.seconds ? b : a));
+        // A job's `timeout-minutes` is a safety net, not a budget for the command: only an explicit
+        // budget variable is evidence for MET007 (`explicitSeconds`).
+        const explicit = limits.filter(l => l.explicit);
+        const explicitBest = explicit.length ? explicit.reduce((a, b) => (b.seconds < a.seconds ? b : a)) : null;
+        const cur = budgets.get(call);
+        if (!cur || best.seconds < cur.seconds) budgets.set(call, { ...best, file: rel, explicit: explicitBest ? { ...explicitBest, file: rel } : cur?.explicit || null });
+      }
+    };
+    for (const raw of lines) {
+      const line = raw.replace(/\s+#.*$/, '');
+      if (!line.trim()) continue;
+      const indent = raw.match(/^\s*/)[0].length;
+      if (envTarget && indent > envIndent) {
+        const kv = /^\s*([A-Za-z_][\w]*)\s*:\s*(.+)$/.exec(line);
+        const b = kv && envBudget(kv[1], kv[2].trim());
+        if (b) envTarget.push(b);
+        continue;
+      }
+      envTarget = null;
+      if (runIndent >= 0 && indent > runIndent && step) {
+        const call = scriptCalled(line, scripts);
+        if (call) step.calls.push(call.name);
+        continue;
+      }
+      runIndent = -1;
+      if (/^jobs:\s*$/.test(line)) { flushStep(); step = null; job = null; continue; }
+      if (indent === 2 && /^\s{2}[\w-]+:\s*$/.test(line)) { flushStep(); step = null; job = { env: [], timeout: null }; continue; }
+      if (/^\s*-\s/.test(line) && job) { flushStep(); step = { env: [], timeout: null, calls: [] }; }
+      const body = line.replace(/^\s*-\s+/, ' '.repeat(indent + 2));
+      const kv = /^\s*([\w-]+)\s*:\s*(.*)$/.exec(body);
+      if (!kv) continue;
+      const [, key, value] = kv;
+      if (key === 'env' && !value.trim()) {
+        envTarget = indent === 0 ? workflowEnv : step && indent > 4 ? step.env : job ? job.env : workflowEnv;
+        envIndent = indent;
+        continue;
+      }
+      if (key === 'timeout-minutes' && Number(value) > 0) {
+        const t = { seconds: Number(value) * 60, source: `timeout-minutes: ${Number(value)}` };
+        if (step && indent > 4) step.timeout = t; else if (job) job.timeout = t;
+        continue;
+      }
+      if (key === 'run' && step) {
+        if (/^[|>]/.test(value.trim())) { runIndent = indent; continue; }
+        const call = scriptCalled(value, scripts);
+        if (call) step.calls.push(call.name);
+      }
+    }
+    flushStep();
+  }
+  return budgets;
+}
+
+/**
+ * MET005: a documented minimum Node.js version against `engines.node`. MET006 and MET007: a duration
+ * documented for a package-script command against the CI budget of that command (a budget is a ceiling:
+ * a longer documented time contradicts it, MET006; a budget ten times or more the documented time is only
+ * evidence the number may be stale, MET007, informational). A duration counts only on a line that names
+ * the command; in a shell fence, the command is the code and the duration its trailing `#` comment.
+ * @implements docguard.documented-quantities#FR-002
+ * @implements docguard.documented-quantities#FR-003
+ * @implements docguard.documented-quantities#FR-004
+ */
+function checkQuantityClaims(projectDir, mdFiles, isIgnored, config = {}) {
+  const findings = [];
+  let passed = 0, total = 0;
+  let pkg = null;
+  try { pkg = JSON.parse(readFileSync(resolve(projectDir, 'package.json'), 'utf8')); } catch { return { findings, passed, total }; }
+  const enginesNode = typeof pkg?.engines?.node === 'string' ? pkg.engines.node : null;
+  const engineMajor = enginesNode ? Number((/(\d+)/.exec(enginesNode) || [])[1]) || null : null;
+  const scripts = pkg?.scripts && typeof pkg.scripts === 'object' ? pkg.scripts : {};
+  const budgets = Object.keys(scripts).length ? ciBudgets(projectDir, scripts) : new Map();
+  if (!engineMajor && budgets.size === 0) return { findings, passed, total };
+  for (const mdFile of mdFiles) {
+    const rel = relative(projectDir, mdFile).replace(/\\/g, '/');
+    if (rel.toLowerCase().includes('changelog') || underSpecRoot(rel, projectDir, config) || isIgnored(rel)) continue;
+    let content;
+    try { content = readFileSync(mdFile, 'utf8'); } catch { continue; }
+    let fence = null;
+    content.split('\n').forEach((line, i) => {
+      const f = /^\s*```\s*([\w-]*)/.exec(line);
+      if (f) { fence = fence === null ? f[1].toLowerCase() : null; return; }
+      const location = `${rel}:${i + 1}`;
+      if (engineMajor && fence === null) {
+        const n = NODE_MINIMUM.exec(line);
+        if (n) {
+          total++;
+          const major = Number(n[1] || n[2]);
+          if (major === engineMajor) passed++;
+          else findings.push(mkFinding({
+            code: 'MET005', validator: 'metricsConsistency', severity: 'warn', confidence: 'high',
+            message: `${location} says ${n[0].trim()}; package.json engines.node is "${enginesNode}"`,
+            location,
+            suggestion: { kind: 'review', text: 'Decide which minimum is right and change the other: the document or engines.node in package.json.' },
+          }));
+        }
+      }
+      if (!budgets.size) return;
+      const shell = fence !== null && /^(?:bash|sh|shell|zsh|console|terminal|shell-session|bash-session)$/.test(fence);
+      if (fence !== null && !shell) return;
+      const hash = shell ? line.search(/\s#/) : -1;
+      const code = shell ? (hash >= 0 ? line.slice(0, hash) : line) : line;
+      const prose = shell ? (hash >= 0 ? line.slice(hash + 2) : '') : line;
+      const call = scriptCalled(code, scripts);
+      let d = call && DURATION.exec(prose);
+      // In prose, a duration counts only when phrased as how long the command takes, never a schedule.
+      if (d && !shell) {
+        const before = prose.slice(Math.max(0, d.index - 30), d.index);
+        if (/\b(?:every|each|per|after|within|cron|schedule[ds]?|daily|nightly|weekly)\b[^.]*$/i.test(before)
+          || !(/(?:\btakes?|\btook|\bruns? in|\bfinish(?:es)? in|\bcompletes? in|\blasts?|\bin (?:about|under|around)|[~≈(])\s*$/i.test(before) || /^(?:~|about|around|roughly)/i.test(d[1]))) d = null;
+      }
+      const budget = call && budgets.get(call.name);
+      if (!d || !budget) return;
+      const seconds = Number(d[2]) * UNIT_SECONDS[d[3].toLowerCase()];
+      if (!(seconds > 0)) return;
+      total++;
+      const said = d[1].trim();
+      const where = `${budget.source} (${Math.round(budget.seconds)} s) in ${budget.file}`;
+      if (seconds > budget.seconds) {
+        findings.push(mkFinding({
+          code: 'MET006', validator: 'metricsConsistency', severity: 'warn', confidence: 'high',
+          message: `${location} says \`${call.text}\` takes ${said}; CI gives it ${where}, so a run that long fails there`,
+          location,
+          suggestion: { kind: 'review', text: 'Time the command, then fix the document or the CI budget.' },
+        }));
+      } else if (budget.explicit && budget.explicit.seconds >= 10 * seconds) {
+        const ew = `${budget.explicit.source} (${Math.round(budget.explicit.seconds)} s) in ${budget.explicit.file}`;
+        findings.push(mkFinding({
+          code: 'MET007', validator: 'metricsConsistency', severity: 'warn', confidence: 'medium',
+          message: `${location} says \`${call.text}\` takes ${said}; CI budgets it ${ew}: ${Math.round(budget.explicit.seconds / seconds)}x the documented time, so the number may be stale`,
+          location,
+          suggestion: { kind: 'review', text: 'Time the command and update the document, or lower the CI budget if it is generous on purpose.' },
+        }));
+      } else passed++;
+    });
+  }
+  return { findings, passed, total };
+}
+
 function checkDependencyClaims(projectDir, mdFiles, isIgnored) {
   const out = { findings: [], passed: 0, total: 0 };
   const actual = runtimeDependencyCount(projectDir);
@@ -459,6 +728,7 @@ export function isTestSuiteBound(line) {
  * evidence: transition arrows/from-to wording, historical metadata, and
  * release-history headings. Ambiguous prose remains visible, but a count that
  * appears in both contexts is never handed to the mechanical replace-all fix.
+ * @implements docguard.field-report-740-741#FR-005
  */
 function isHistoricalMetricContext(content, index) {
   const lineStart = content.lastIndexOf('\n', index) + 1;
@@ -471,12 +741,22 @@ function isHistoricalMetricContext(content, index) {
   if (/\b(?:previously|formerly|historically|back then|at launch|in (?:release|version|v)\s*\d|during (?:the )?(?:release|upgrade|migration))\b/i.test(line)) return true;
 
   const before = content.slice(0, lineStart);
-  const headings = [...before.matchAll(/^#{1,6}\s+(.+)$/gm)];
-  const heading = headings.at(-1)?.[1] || '';
-  if (/\b(?:change\s*log|release (?:notes|history)|version history|migration history|what changed)\b/i.test(heading)) return true;
-  // A section pinned to a version ("Results — v0.32.0", "R5 (released in
-  // v0.40.0)", "v0.40.0 candidate") describes that version, not today's tree.
-  if (/\bv\d+\.\d+(?:\.\d+)?\b|\breleased in\b|\bcandidate\b/i.test(heading)) return true;
+  const headings = [...before.matchAll(/^(#{1,6})\s+(.+)$/gm)].map(m => ({ level: m[1].length, text: m[2] }));
+  // The section the line is in, and the sections that contain it: the nearest heading, then each earlier heading of
+  // a higher level. A dated or record section stays history down through its subsections, and ends at the next
+  // heading of its own or a higher level (docguard.field-report-740-741#FR-005).
+  const chain = [];
+  for (let i = headings.length - 1, level = 7; i >= 0; i--) {
+    if (headings[i].level < level) { chain.push(headings[i].text); level = headings[i].level; }
+  }
+  for (const heading of chain) {
+    if (/\b(?:change\s*log|release (?:notes|history)|version history|migration history|what changed|history|hand-?off|session (?:log|notes))\b/i.test(heading)) return true;
+    // A section pinned to a version ("Results — v0.32.0", "R5 (released in
+    // v0.40.0)", "v0.40.0 candidate") describes that version, not today's tree.
+    if (/\bv\d+\.\d+(?:\.\d+)?\b|\breleased in\b|\bcandidate\b/i.test(heading)) return true;
+    // A section pinned to a date ("Handoff (2026-12-01)") records that day.
+    if (/(?:^|[^\d])\d{4}-\d{2}-\d{2}(?:[^\d]|$)/.test(heading)) return true;
+  }
 
   const prefix = content.slice(0, Math.min(content.length, 4096));
   return /<!--\s*docguard:status\s+(?:historical|superseded|deprecated|archived)\s*-->/i.test(prefix);
@@ -539,7 +819,8 @@ function findMarkdownFiles(dir, config = {}) {
   }
   for (const sub of resolveDocDirs(dir, config)) {
     const searchDir = resolve(dir, sub);
-    if (existsSync(searchDir)) walkFiles(searchDir, add);
+    // A backup-named document is not a document (specs/100-file-kinds D6).
+    if (existsSync(searchDir)) walkFiles(searchDir, add, { root: resolve(dir), config, skipKinds: ['backup'] });
   }
   // The Spec Kit constitution governs the project and lives in a dot
   // directory the walkers skip — read it explicitly.

@@ -1,6 +1,9 @@
 /** Explicit document roles let existing repository layouts serve as canonical input. */
 import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
-import { resolve, isAbsolute, join, basename } from 'node:path';
+import { resolve, isAbsolute, join, basename, relative, sep } from 'node:path';
+import { fileKind, isFeatureSpecDirectory, NOT_OWN_KINDS, COPY_KINDS } from './shared-file-kind.mjs';
+// The Spec Kit feature-directory rule lives with the file-kind vocabulary (specs/100-file-kinds), which this module now asks.
+export { isFeatureSpecDirectory };
 export const DOC_ROLES = Object.freeze({
   architecture: 'docs-canonical/ARCHITECTURE.md', dataModel: 'docs-canonical/DATA-MODEL.md',
   security: 'docs-canonical/SECURITY.md', testSpec: 'docs-canonical/TEST-SPEC.md',
@@ -16,6 +19,25 @@ export function docRolePath(config = {}, role) {
   if (isAbsolute(path) || /^[A-Za-z]:/.test(path) || path.split('/').some(p => p === '..' || p.toLowerCase() === '.local' || p.toLowerCase() === '.git')) throw new Error('Document role path must stay within the project: ' + role);
   return path.startsWith('./') ? path.slice(2) : path;
 }
+/**
+ * The fix text for a document role whose file does not exist, in the order a
+ * project can act on it: the mapping first (spec 093, `docs.roles`), creating a
+ * file last. A project that keeps the document somewhere else is told where to
+ * say so; one that already mapped it is told which file the mapping expects.
+ *
+ * @param {object} config
+ * @param {string} role   a key of DOC_ROLES
+ * @param {string} label  what the document is called in prose ("the API reference")
+ * @param {string} content what to put in it, as a clause that completes "Create <path> ..."
+ */
+export function roleMappingFix(config, role, label, content) {
+  const path = docRolePath(config, role);
+  if (config?.docs?.roles?.[role] !== undefined) {
+    return `docs.roles.${role} in .docguard.json maps ${label} to ${path}, and that file does not exist: point docs.roles.${role} at the Markdown file that holds it, or create ${path} ${content}.`;
+  }
+  return `If the project already keeps ${label} in another Markdown file, set docs.roles.${role} in .docguard.json to that file: "docs": { "roles": { "${role}": "<path to that file>" } }. Otherwise create ${path} ${content}.`;
+}
+
 /**
  * The path a document role reads. An explicit `docs.roles` mapping wins; else
  * the default path; else, when the default is missing, the one canonical
@@ -62,6 +84,25 @@ export function applyDocRoles(projectDir, config) {
 export function remapDocPath(config, path) {
   const role = Object.keys(DOC_ROLES).find(key => DOC_ROLES[key] === path);
   return role ? docRolePath(config, role) : path;
+}
+
+/**
+ * The project-relative path a default role path is read from: the path
+ * `resolveDocRole` finds (an explicit mapping, the default, or the one
+ * same-named document in `requiredFiles.canonical` or the canonical tree).
+ * A path that is no role's default is returned unchanged. `remapDocPath`
+ * stays the pure, filesystem-free mapping.
+ *
+ * @implements docguard.configured-canonical-paths#FR-001
+ * @implements docguard.configured-canonical-paths#FR-002
+ */
+export function resolveDocPath(projectDir, config, path) {
+  const role = Object.keys(DOC_ROLES).find(key => DOC_ROLES[key] === path);
+  if (!role) return path;
+  let abs;
+  // A rejected mapping (a symlinked path) keeps the pure mapping these callers read before.
+  try { abs = resolveDocRole(projectDir, config, role); } catch { return docRolePath(config, role); }
+  return relative(resolve(projectDir), abs).split(sep).join('/');
 }
 
 export function mappedRolesForPath(config = {}, path) {
@@ -135,12 +176,12 @@ export function assertDefaultDocWrites(config) {
 const DOC_EXTENSIONS = new Set(['.md', '.markdown', '.mdx']);
 
 /**
- * Names a role is known by in the wild, normalised.
+ * Names a role is known by in the wild, normalized.
  *
  * Matching the exact default filename only (`DATA-MODEL.md`) missed every real
  * project: the same document ships as `data_model.md`, `datamodel.md`,
  * `Data Model.md`, or `API.md` instead of `API-REFERENCE.md`. Separators, case
- * and extension are all noise, so names are normalised to letters and digits
+ * and extension are all noise, so names are normalized to letters and digits
  * before comparison and every plausible spelling collapses to one key.
  *
  * Kept deliberately tight. A directory has to hold at least two roles before it
@@ -165,7 +206,7 @@ for (const [role, names] of Object.entries(ROLE_SYNONYMS)) {
   }
 }
 
-/** Normalise a filename to comparable letters and digits, or null if not a doc. */
+/** Normalize a filename to comparable letters and digits, or null if not a doc. */
 export function normaliseDocName(filename) {
   const dot = filename.lastIndexOf('.');
   if (dot <= 0) return null;
@@ -189,12 +230,12 @@ export function roleForFilename(filename) {
  * on macOS the probe matches `roadmap.md`, on Linux it does not, so the same
  * repository is judged differently by platform.
  *
- * Reading each directory and normalising what is there fixes both: matching is
+ * Reading each directory and normalizing what is there fixes both: matching is
  * explicitly case- and separator-insensitive everywhere, and one alias table
  * covers the spellings people use.
  *
  * @param {string} projectDir
- * @param {string[]} aliases  normalised names to accept (see normaliseDocName)
+ * @param {string[]} aliases  normalized names to accept (see normaliseDocName)
  * @param {string[]} dirs     project-relative directories to search ('' = root)
  * @returns {string[]} project-relative POSIX paths, de-duplicated, existing
  */
@@ -236,26 +277,14 @@ export function findDocsByName(projectDir, aliases, dirs) {
  * @param {{maxDepth?: number, skip?: Set<string>}} [opts]
  * @returns {Array<{dir: string, roles: Record<string,string>, count: number}>}
  */
-/**
- * A Spec Kit feature directory: `specs/003-enhanced-transcripts/` and the like.
- * These hold ONE feature's spec and data model, so a directory that happens to
- * carry two role-named files is still that feature's folder, never the
- * project's canonical documentation root. Adopting one would point every
- * validator at a single versioned feature.
- */
-export function isFeatureSpecDirectory(relDir) {
-  if (typeof relDir !== 'string' || !relDir) return false;
-  const segments = relDir.split('/');
-  return segments.some((segment, index) => /^\d{3,}[-_]/.test(segment)
-    && (index === 0 || ['specs', 'spec', 'features'].includes(segments[index - 1].toLowerCase())));
-}
-
 export function detectCanonicalLayout(projectDir, opts = {}) {
   const maxDepth = opts.maxDepth ?? 4;
-  const skip = opts.skip ?? new Set([
-    'node_modules', '.git', '.local', 'dist', 'build', 'coverage',
-    'vendor', '__pycache__', '.venv', 'venv', '.next', 'target', '.testguard',
-  ]);
+  const config = opts.config || {};
+  // A directory is skipped when it is a copy or not this project's file (spec 100 D4): a template, fixture or test
+  // folder, vendored or generated code, a backup folder, a nested checkout. `venv` is a virtualenv by convention,
+  // and dot directories hold tools' files. An explicit `skip` set (a caller's own) still applies.
+  const skip = opts.skip ?? new Set(['venv']);
+  const root = resolve(projectDir);
 
   const byBasename = roleForFilename;
 
@@ -267,19 +296,23 @@ export function detectCanonicalLayout(projectDir, opts = {}) {
     try { entries = readdirSync(absDir, { withFileTypes: true }); } catch { return; }
     for (const entry of entries) {
       const name = entry.name;
+      const rel = relDir ? `${relDir}/${name}` : name;
       if (entry.isDirectory()) {
         if (skip.has(name) || name.startsWith('.')) continue;
-        walk(join(absDir, name), relDir ? `${relDir}/${name}` : name, depth + 1);
+        if (fileKind(rel, config, { asDirectory: true, root, kinds: NOT_OWN_KINDS }).kind !== 'own') continue;
+        walk(join(absDir, name), rel, depth + 1);
         continue;
       }
       const role = byBasename(name);
       if (!role) continue;
+      // A backup-named document (`ARCHITECTURE copy.md`) is not the project's document either.
+      if (fileKind(rel, config, { root, kinds: NOT_OWN_KINDS }).kind !== 'own') continue;
       const key = relDir || '.';
       if (!found.has(key)) found.set(key, {});
-      found.get(key)[role] = relDir ? `${relDir}/${name}` : name;
+      found.get(key)[role] = rel;
     }
   };
-  walk(resolve(projectDir), '', 0);
+  walk(root, '', 0);
 
   return [...found.entries()]
     .map(([dir, roles]) => ({ dir, roles, count: Object.keys(roles).length }))
@@ -299,6 +332,9 @@ function uniqueSameNamedCanonical(projectDir, config, name) {
   }
   // A bounded walk of the canonical directory (shared-ignore imports this
   // module, so it cannot import listCanonicalDocs back).
+  // A backup, archived or template copy never stands in for a role document (spec 100 D3): the walk does not
+  // enter `docs-canonical/archive/` and does not take `ARCHITECTURE copy.md`, so a missing document stays
+  // missing for every validator alike (STR001 and STR003 read the same path).
   const walk = (rel, depth) => {
     if (depth > 6 || found.size > 1) return;
     let entries;
@@ -306,8 +342,9 @@ function uniqueSameNamedCanonical(projectDir, config, name) {
     for (const e of entries) {
       if (e.name.startsWith('.') || e.isSymbolicLink()) continue;
       const child = `${rel}/${e.name}`;
-      if (e.isDirectory()) walk(child, depth + 1);
-      else if (e.isFile() && e.name === name) found.add(child);
+      if (e.isDirectory()) {
+        if (fileKind(child, config, { asDirectory: true, root: resolve(projectDir), kinds: COPY_KINDS }).kind === 'own') walk(child, depth + 1);
+      } else if (e.isFile() && e.name === name && fileKind(child, config, { root: resolve(projectDir), kinds: COPY_KINDS }).kind === 'own') found.add(child);
     }
   };
   walk('docs-canonical', 0);

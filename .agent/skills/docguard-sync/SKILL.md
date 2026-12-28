@@ -1,20 +1,20 @@
 ---
 name: docguard-sync
-description: Keep canonical documentation ALWAYS UP TO DATE. Refreshes code-truth doc sections in place (mechanical, idempotent, preserves human prose) and flags the prose sections you must review when code changes.
-compatibility: Requires DocGuard CLI installed (npm i -g docguard-cli, or npx --yes docguard-cli@0.45.1)
+description: Keep canonical docs ALWAYS UP TO DATE. Refreshes code-truth doc sections in place (mechanical, idempotent, preserves human prose) and flags the prose sections you must review when code changes.
+compatibility: Requires DocGuard CLI installed (npm i -g docguard-cli, or npx --yes docguard-cli@0.55.0)
 metadata:
   author: docguard
-  version: 0.45.1
+  version: 0.55.0
   source: extensions/spec-kit-docguard/skills/docguard-sync
 ---
-<!-- docguard:version: 0.45.1 -->
+<!-- docguard:version: 0.55.0 -->
 
 # DocGuard Sync Skill
 
 ## Running DocGuard
 
 Run `docguard` from PATH when it is installed. Otherwise run
-`npx --yes docguard-cli@0.45.1`, the release these instructions ship with, in its
+`npx --yes docguard-cli@0.55.0`, the release these instructions ship with, in its
 place. Every `docguard …` command below means one of the two.
 
 ## User Input
@@ -93,7 +93,7 @@ combine with `docguard fix --write` (the mechanical removal of stale endpoints).
 `parserTier` — see `guard --format json`):
 
 - **`act`** — DocGuard asserts a defect and names the correction. Sync or `fix --write` may clear it.
-- **`escalate`** — DocGuard observed a signal; the judgement is yours. **A sync is not an answer to one.** Rewriting prose, or re-running `sync --write` to move a timestamp, makes the message stop printing without anyone deciding anything. Read the code and the document, decide which side is wrong, and record that decision.
+- **`escalate`** — DocGuard observed a signal; the judgment is yours. **A sync is not an answer to one.** Rewriting prose, or re-running `sync --write` to move a timestamp, makes the message stop printing without anyone deciding anything. Read the code and the document, decide which side is wrong, and record that decision.
 
 FRS002 is the one you will hit most: "N code commits since the document was
 reviewed" counts commits exactly via `git log`, so it is `confidence: high`, yet

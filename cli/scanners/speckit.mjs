@@ -22,13 +22,20 @@
  * Zero NPM runtime dependencies — pure Node.js built-ins only.
  */
 
-import { existsSync, readFileSync, readdirSync, statSync, copyFileSync, writeFileSync } from 'node:fs';
+import { MAX_ROOTS, newSpecRoot, specRootConfig, specRoots, truncatedSpecRootPatterns, unmatchedSpecRootPatterns } from '../shared-spec-roots.mjs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { resolve, join, relative, dirname, basename, extname } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { mkFinding, resultFromFindings, lineSuppresses } from '../findings.mjs';
-import { isGitRepo, gitMetadataStatus, unreadableGitApplicability } from '../shared-git.mjs';
+import { isGitRepo, gitMetadataStatus, unreadableGitApplicability, gitIgnoredPaths, runGit } from '../shared-git.mjs';
+import { chainCoverage } from './chain-coverage.mjs';
+import { isTerminalStatus, parseLifecycleStatus } from './lifecycle-status.mjs';
+import { acceptedFormsHint, hasPhaseWord, headingLabelVia, idForEnglishLabel, labelContext, unsupportedEntry } from '../shared-labels.mjs';
 import { walkFiles, relPosix } from '../shared-ignore.mjs';
 import { readScannable } from '../shared-source.mjs';
+import { SCRIPT_EXTENSIONS, codeExtensions, isSalesforceMetadata, metadataApiName } from '../shared-languages.mjs';
+import { contractFields } from '../shared-result-contract.mjs';
+import { safeWrite } from '../writers/generate-io.mjs';
 
 // ──── Spec Kit Mandatory Sections ────
 // Based on spec-kit's spec-template.md, plan-template.md, tasks-template.md
@@ -49,34 +56,13 @@ const TASKS_MANDATORY_PATTERNS = [
   /Phase\s+\d/i,           // Must have phased breakdown
 ];
 
-// ──── Safety Helper ────
-
-/**
- * Create a .bak backup before overwriting existing files.
- */
-function backupFile(filePath) {
-  if (existsSync(filePath)) {
-    try {
-      const content = readFileSync(filePath, 'utf-8');
-      if (content.trim().length > 0) {
-        copyFileSync(filePath, filePath + '.bak');
-      }
-    } catch { /* non-fatal */ }
-  }
-}
-
-function safeWrite(filePath, content) {
-  backupFile(filePath);
-  writeFileSync(filePath, content, 'utf-8');
-}
-
 // ──── Detection ────
 
 /**
  * Scan a specs directory for feature spec folders.
  * Returns array of { name, hasSpec, hasPlan, hasTasks, specPath, planPath, tasksPath }.
  */
-function scanSpecsDir(specsDir) {
+function scanSpecsDir(specsDir, rootRel = 'specs', configured = false) {
   const specs = [];
   if (!existsSync(specsDir)) return specs;
 
@@ -95,6 +81,11 @@ function scanSpecsDir(specsDir) {
       if (existsSync(specFile) || existsSync(planFile) || existsSync(tasksFile)) {
         specs.push({
           name: feature,
+          // docguard.spec-roots#FR-004: the feature folder's full path; `display` is what messages name
+          // (0.51.0 named every feature `specs/<name>`, so without the key that text is unchanged).
+          root: rootRel,
+          dir: `${rootRel}/${feature}`,
+          display: configured ? `${rootRel}/${feature}` : `specs/${feature}`,
           hasSpec: existsSync(specFile),
           hasPlan: existsSync(planFile),
           hasTasks: existsSync(tasksFile),
@@ -131,7 +122,7 @@ export function findConstitution(projectDir) {
  *
  * @returns {{ detected, specifyDir, specs[], constitution, constitutionPath, memory, source }}
  */
-export function detectSpecKit(projectDir) {
+export function detectSpecKit(projectDir, config = {}) {
   const result = {
     detected: false,
     specifyDir: false,
@@ -149,11 +140,6 @@ export function detectSpecKit(projectDir) {
     result.specifyDir = true;
     result.source = 'specify';
 
-    // Specs under .specify/specs/ (v3 standard path)
-    const v3Specs = scanSpecsDir(resolve(specifyDir, 'specs'));
-    if (v3Specs.length > 0) {
-      result.specs.push(...v3Specs);
-    }
 
     // Constitution at .specify/memory/constitution.md (v3 standard)
     const v3Constitution = resolve(specifyDir, 'memory', 'constitution.md');
@@ -169,14 +155,16 @@ export function detectSpecKit(projectDir) {
     }
   }
 
-  // ── 2. Legacy paths (fallback for pre-v3 or manual setups) ──
-  // Only check legacy if not already detected via .specify/
-  if (result.specs.length === 0) {
-    const legacySpecs = scanSpecsDir(resolve(projectDir, 'specs'));
-    if (legacySpecs.length > 0) {
+  // ── 2. Spec folders (docguard.spec-roots#FR-004) ──
+  // Without specKit.specRoots: `.specify/specs` when it holds a feature, otherwise
+  // `specs` (the 0.51.0 rule); with it, every configured root.
+  const rootConfig = specRootConfig(config);
+  for (const root of specRoots(projectDir, config, 'discovery')) {
+    const found = scanSpecsDir(root.abs, root.rel, rootConfig.configured);
+    if (found.length > 0) {
       result.detected = true;
       result.source = result.source || 'legacy';
-      result.specs.push(...legacySpecs);
+      result.specs.push(...found);
     }
   }
 
@@ -211,24 +199,34 @@ export function detectSpecKit(projectDir) {
  *
  * @param {string} content - File content
  * @param {string[]} sections - Required section heading texts
- * @returns {{ found: string[], missing: string[] }}
+ * @param {object|null} [labels] `labelContext(config)` (spec 104): a section is also found by a marker or an alias
+ * @returns {{ found: string[], missing: string[], unsupported: string[] }} `unsupported`: absent under every form, in a language with no built-in set
  */
-function checkSections(content, sections) {
+function checkSections(content, sections, labels = null) {
   const found = [];
   const missing = [];
+  const unsupported = [];
 
   for (const section of sections) {
     // Match both "## Requirements" and "### Functional Requirements"
     const pattern = new RegExp(`^#{1,4}\\s+.*${section.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'im');
     if (pattern.test(content)) {
       found.push(section);
-    } else {
-      missing.push(section);
+      continue;
     }
+    // spec 104 FR-015: the same section written with the marker, an alias of
+    // `docs.language` or a `docs.labelAliases` entry (a whole heading, levels 1 to 4).
+    const id = idForEnglishLabel(section);
+    if (id && headingLabelVia(content, id, labels, { minLevel: 1, maxLevel: 4 })) found.push(section);
+    else if (id && labels?.unsupported) unsupported.push(section);
+    else missing.push(section);
   }
 
-  return { found, missing };
+  return { found, missing, unsupported };
 }
+
+/** The message tail of a missing section: the accepted forms under a configured language, nothing for English. */
+const formsFor = (section, labels) => acceptedFormsHint(idForEnglishLabel(section), labels);
 
 /**
  * Validate the quality of a spec.md file against spec-kit standards.
@@ -237,9 +235,12 @@ function checkSections(content, sections) {
  *   - Has mandatory sections (User Scenarios, Requirements, Success Criteria)
  *   - Has FR-xxx requirement IDs
  *   - Has acceptance scenarios (Given/When/Then)
+ *
+ * @returns {{ issues: string[], unjudged: string[] }} `unjudged` are section ids a language with no built-in set could not be judged for
  */
-function validateSpecQuality(specPath) {
+function validateSpecQuality(specPath, labels = null) {
   const issues = [];
+  const unjudged = [];
   const content = readFileSync(specPath, 'utf-8');
 
   // Bugfix / lightweight specs document a defect (symptom → root cause → fix),
@@ -249,18 +250,20 @@ function validateSpecQuality(specPath) {
   // and we validate the bugfix-appropriate shape instead: the spec must still
   // state a Root Cause and a Fix, so it's a narrower check, not a free pass.
   if (/<!--\s*docguard:spec-type\s+(?:bugfix|lightweight|patch)\b/i.test(content)) {
-    const { missing } = checkSections(content, ['Root Cause', 'Fix']);
+    const { missing, unsupported } = checkSections(content, ['Root Cause', 'Fix'], labels);
     for (const section of missing) {
-      issues.push(`Bugfix spec missing "${section}" — a defect spec must state its root cause and fix`);
+      issues.push(`Bugfix spec missing "${section}" — a defect spec must state its root cause and fix${formsFor(section, labels)}`);
     }
-    return issues;
+    unjudged.push(...unsupported.map(idForEnglishLabel));
+    return { issues, unjudged };
   }
 
   // Check mandatory sections
-  const { missing } = checkSections(content, SPEC_MANDATORY_SECTIONS);
+  const { missing, unsupported } = checkSections(content, SPEC_MANDATORY_SECTIONS, labels);
   for (const section of missing) {
-    issues.push(`Missing mandatory section: "${section}" (spec-kit spec-template.md)`);
+    issues.push(`Missing mandatory section: "${section}" (spec-kit spec-template.md)${formsFor(section, labels)}`);
   }
+  unjudged.push(...unsupported.map(idForEnglishLabel));
 
   // Check for FR-xxx or FR-NNN requirement IDs
   const hasFRIds = /\b(FR|REQ|NFR)-\d{2,4}\b/.test(content);
@@ -274,35 +277,40 @@ function validateSpecQuality(specPath) {
     issues.push('No success criteria IDs found (expected SC-001, SC-002, etc.)');
   }
 
-  return issues;
+  return { issues, unjudged };
 }
 
 /**
  * Validate the quality of a plan.md file.
+ * @returns {{ issues: string[], unjudged: string[] }}
  */
-function validatePlanQuality(planPath) {
+function validatePlanQuality(planPath, labels = null) {
   const issues = [];
   const content = readFileSync(planPath, 'utf-8');
 
-  const { missing } = checkSections(content, PLAN_MANDATORY_SECTIONS);
+  const { missing, unsupported } = checkSections(content, PLAN_MANDATORY_SECTIONS, labels);
   for (const section of missing) {
-    issues.push(`Missing mandatory section: "${section}" (spec-kit plan-template.md)`);
+    issues.push(`Missing mandatory section: "${section}" (spec-kit plan-template.md)${formsFor(section, labels)}`);
   }
 
-  return issues;
+  return { issues, unjudged: unsupported.map(idForEnglishLabel) };
 }
 
 /**
  * Validate the quality of a tasks.md file.
+ * @returns {{ issues: string[], unjudged: string[] }}
  */
-function validateTasksQuality(tasksPath) {
+function validateTasksQuality(tasksPath, labels = null) {
   const issues = [];
+  const unjudged = [];
   const content = readFileSync(tasksPath, 'utf-8');
 
-  // Must have phased breakdown
-  const hasPhases = TASKS_MANDATORY_PATTERNS.some(p => p.test(content));
+  // Must have phased breakdown. `Phase 1` is the legacy rule; `Fase 1` (or a
+  // `docs.labelAliases.phase` word) joins it under a configured language.
+  const hasPhases = TASKS_MANDATORY_PATTERNS.some(p => p.test(content)) || hasPhaseWord(content, labels);
   if (!hasPhases) {
-    issues.push('No phased task breakdown found (expected "Phase 1:", "Phase 2:", etc.)');
+    if (labels?.unsupported) unjudged.push('phase');
+    else issues.push(`No phased task breakdown found (expected "Phase 1:", "Phase 2:", etc.)${acceptedFormsHint('phase', labels)}`);
   }
 
   // Must have task IDs
@@ -311,7 +319,7 @@ function validateTasksQuality(tasksPath) {
     issues.push('No task IDs found (expected T001, T002, etc.)');
   }
 
-  return issues;
+  return { issues, unjudged };
 }
 
 // ──── Phantom-Completion Detection (SPK008/SPK009, v0.30) ────
@@ -344,12 +352,14 @@ const CHECKED_TASK_RE = /^\s*-\s*\[[xX]\]\s*(T\d{3,4})?\s*(.+)$/;
 const MAX_PHANTOM_FINDINGS = 10;
 
 /** Code-ish extensions whose content can carry task-ID / symbol evidence. */
-const EVIDENCE_CODE_EXTS = new Set([
-  '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx',
-  '.py', '.go', '.rs', '.java', '.rb', '.php', '.kt', '.swift',
-  '.c', '.h', '.cpp', '.hpp', '.cs', '.sh', '.sql',
-  '.yml', '.yaml', '.json', '.toml',
-]);
+// Every programming language and script (specs/107-language-registry), plus the data formats a task delivers.
+// Salesforce metadata XML is the deliverable too (docguard.field-report-fixes#FR-008, `isEvidenceFile`).
+const EVIDENCE_CODE_EXTS = codeExtensions([...SCRIPT_EXTENSIONS, '.sql', '.yml', '.yaml', '.json', '.toml']);
+
+/** Is this file read for symbol and task-ID evidence? Metadata XML counts; other XML does not. */
+function isEvidenceFile(absPath) {
+  return EVIDENCE_CODE_EXTS.has(extname(absPath).toLowerCase()) || isSalesforceMetadata(absPath);
+}
 
 /**
  * Parse checked tasks (`- [x] T001 …`) out of a tasks.md.
@@ -483,14 +493,31 @@ function scanRepoForEvidence(projectDir, needles) {
   const symbolRes = new Map();
   for (const sym of needles.symbols) symbolRes.set(sym, new RegExp(`\\b${escapeRe(sym)}\\b`));
   const wantContent = needles.ids.size > 0 || symbolRes.size > 0;
+  // docguard.field-report-fixes#FR-008: a file that quotes a checked task (a saved guard report, a script that
+  // echoes the task) is not implementation evidence. Plain and JSON-escaped forms are both checked.
+  const quotes = [...(needles.texts || [])].filter(t => t.length >= 12).flatMap(t => [t, JSON.stringify(t).slice(1, -1)]);
+  const root = resolve(projectDir);
+  const noteName = (name) => {
+    if (needles.basenames.has(name)) found.basenames.add(name);
+    // A metadata file names its deliverable by API name (`Widget__c.object-meta.xml` → `Widget__c`).
+    const api = metadataApiName(name);
+    if (api && needles.basenames.has(api)) found.basenames.add(api);
+  };
+  const seenDirs = new Set();
   walkFiles(projectDir, (absPath) => {
-    const base = basename(absPath);
-    if (needles.basenames.has(base)) found.basenames.add(base);
+    // A directory is a deliverable too (a custom object is `objects/Widget__c/`): note every ancestor once.
+    for (let d = dirname(absPath); d.length > root.length && !seenDirs.has(d); d = dirname(d)) {
+      seenDirs.add(d);
+      const name = basename(d);
+      if (name.length >= 5) noteName(name);
+    }
+    noteName(basename(absPath));
     if (!wantContent) return;
-    if (!EVIDENCE_CODE_EXTS.has(extname(absPath).toLowerCase())) return;
+    if (!isEvidenceFile(absPath)) return;
     if (found.ids.size === needles.ids.size && found.symbols.size === symbolRes.size) return;
     const content = readScannable(absPath);
     if (!content) return;
+    if (quotes.some(q => content.includes(q))) return;
     if (needles.ids.size > found.ids.size) {
       for (const m of content.matchAll(/\bT\d{3,4}\b/g)) {
         if (needles.ids.has(m[0])) found.ids.add(m[0]);
@@ -511,16 +538,13 @@ function scanRepoForEvidence(projectDir, needles) {
  * means this tier contributes no evidence.
  */
 function taskIdInGitLog(projectDir, id) {
-  try {
-    const out = execFileSync(
-      'git',
-      ['log', `--grep=${id}`, '--format=%B'],
-      { cwd: projectDir, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 8 * 1024 * 1024 }
-    );
-    return new RegExp(`\\b${id}(?!\\d)`).test(out);
-  } catch {
-    return false;
-  }
+  // docguard.verdict-contract#FR-004: a failed log is a recorded gap, and
+  // guard withholds SPK008 (an absence claim) while any gap stands.
+  const r = runGit(projectDir, ['log', `--grep=${id}`, '--format=%B'], {
+    operation: 'git log --grep (task evidence)', answers: [0], maxBuffer: 8 * 1024 * 1024,
+  });
+  if (r.status !== 0 || r.error) return false;
+  return new RegExp(`\\b${id}(?!\\d)`).test(r.stdout);
 }
 
 /**
@@ -578,8 +602,9 @@ export function detectPhantomCompletions(projectDir, specs) {
   }
 
   if (pending.length > 0) {
-    const needles = { basenames: new Set(), symbols: new Set(), ids: new Set() };
+    const needles = { basenames: new Set(), symbols: new Set(), ids: new Set(), texts: new Set() };
     for (const p of pending) {
+      needles.texts.add(p.task.text);
       for (const b of p.basenames) needles.basenames.add(b);
       for (const s of p.symbols) needles.symbols.add(s);
       if (p.task.id) needles.ids.add(p.task.id);
@@ -629,7 +654,7 @@ const SPECKIT_CDD_MAP = {
 export function generateFromSpecKit(projectDir, config, flags) {
   const results = { generated: [], skipped: [], errors: [] };
 
-  const speckit = detectSpecKit(projectDir);
+  const speckit = detectSpecKit(projectDir, config);
   if (!speckit.detected) {
     results.errors.push('No Spec Kit artifacts detected. Run `specify init` to initialize, or install via: uv tool install specify-cli --from git+https://github.com/github/spec-kit.git');
     return results;
@@ -662,7 +687,8 @@ export function generateFromSpecKit(projectDir, config, flags) {
 
       lines.push(`<!-- Generated by DocGuard from Spec Kit artifacts on ${new Date().toISOString().split('T')[0]} -->`);
 
-      safeWrite(reqPath, lines.join('\n'));
+      // @implements docguard.pending-change-and-backup-fixes#FR-002
+      safeWrite(reqPath, lines.join('\n'), { projectDir });
       results.generated.push('REQUIREMENTS.md');
     }
   }
@@ -716,13 +742,78 @@ export function generateFromSpecKit(projectDir, config, flags) {
  * above for the tier design). Opt out per-project with
  * `"specKit": { "phantomCheck": false }` in .docguard.json.
  */
+/**
+ * Whether Spec-Kit's kind of check belongs to the project. It always does: the
+ * validator answers, for every project, whether it carries Spec Kit artifacts
+ * (SPK001 when it does not), and checks their structure and quality when it
+ * does, so it examines something in every run.
+ * @implements docguard.strict-by-default#FR-006
+ */
+export function specKitApplies() {
+  return { applies: true, evidence: 'every project is checked for Spec Kit artifacts, and its specs, plans and tasks are checked when it has them' };
+}
+
+function specKitContract(performed, found) {
+  return contractFields({
+    performed, found, ran: `checked ${performed} Spec Kit artifact(s)`,
+    decide: specKitApplies,
+    empty: () => ({ emptyCause: 'needs-content', note: 'Spec-Kit checked no artifact, although it reports an absent Spec Kit as a finding.', howToConfigure: 'Run `specify init` to create the .specify/ directory and the specs/ layout that Spec-Kit checks.' }),
+  });
+}
+
 export function validateSpecKitIntegration(projectDir, config) {
   const findings = [];
   let passed = 0;
   let total = 0;
   let untouchedUnavailable = null;
+  // spec 104: the label context of `docs.language`; a section a language with no
+  // built-in set cannot be judged for is listed, not reported (FR-011).
+  const labels = labelContext(config);
+  const notSupported = [];
 
-  const speckit = detectSpecKit(projectDir);
+  const speckit = detectSpecKit(projectDir, config);
+
+  // SPK017 and SPK018 (docguard.spec-roots#FR-007): an invalid specKit.specRoots or newSpecRoot falls back to the
+  // default rule, so it is reported rather than ignored; a pattern that matches no folder is a likely typo.
+  const rootConfig = specRootConfig(config);
+  if (config?.specKit?.specRoots !== undefined || config?.specKit?.newSpecRoot !== undefined) {
+    total++;
+    const before = findings.length;
+    for (const problem of rootConfig.problems) {
+      findings.push(mkFinding({
+        code: 'SPK017', validator: 'specKit', severity: 'warn', confidence: 'high', disposition: 'act',
+        message: `${problem}; Spec-Kit, the registry, traceability and the spec-first gate use the default spec roots until it is fixed`,
+        location: '.docguard.json',
+        suggestion: { kind: 'fix', text: 'Fix the key in .docguard.json, or remove it to use the default roots (specs and .specify/specs).' },
+      }));
+    }
+    for (const pattern of unmatchedSpecRootPatterns(projectDir, config)) {
+      findings.push(mkFinding({
+        code: 'SPK018', validator: 'specKit', severity: 'warn', confidence: 'high', disposition: 'act',
+        message: `specKit.specRoots pattern ${JSON.stringify(pattern)} matches no folder`,
+        location: '.docguard.json',
+        suggestion: { kind: 'fix', text: 'Correct the pattern (paths are relative to the project root; * stands for one folder name) or remove it.' },
+      }));
+    }
+    for (const pattern of truncatedSpecRootPatterns(projectDir, config)) {
+      findings.push(mkFinding({
+        code: 'SPK017', validator: 'specKit', severity: 'warn', confidence: 'high', disposition: 'act',
+        message: `specKit.specRoots pattern ${JSON.stringify(pattern)} matched more than ${MAX_ROOTS} folders; only the first ${MAX_ROOTS} in sorted order are read, so specs in the rest are not checked`,
+        location: '.docguard.json',
+        suggestion: { kind: 'fix', text: 'Narrow the pattern (name more of the path instead of *), or split the repository into fewer spec roots.' },
+      }));
+    }
+    const newRoot = newSpecRoot(projectDir, config);
+    if (newRoot.problem && !rootConfig.problems.length) {
+      findings.push(mkFinding({
+        code: 'SPK017', validator: 'specKit', severity: 'warn', confidence: 'high', disposition: 'act',
+        message: `${newRoot.problem}; \`generate --spec\` refuses to write until it is`,
+        location: '.docguard.json',
+        suggestion: { kind: 'fix', text: 'Set specKit.newSpecRoot to one of the folders specKit.specRoots matches.' },
+      }));
+    }
+    if (findings.length === before) passed++;
+  }
 
   // If no Spec Kit detected, suggest it
   if (!speckit.detected) {
@@ -735,7 +826,7 @@ export function validateSpecKitIntegration(projectDir, config) {
       location: null,
       suggestion: { kind: 'review', text: 'Adopt spec-driven development by initializing Spec Kit', command: 'specify init' },
     }));
-    return resultFromFindings(findings, { passed, total });
+    return { ...resultFromFindings(findings, { passed, total }), ...specKitContract(total, true) };
   }
 
   // ── Check 1: .specify/ directory exists ──
@@ -760,7 +851,8 @@ export function validateSpecKitIntegration(projectDir, config) {
       total++;
       const loc = relative(projectDir, spec.specPath);
       try {
-        const issues = validateSpecQuality(spec.specPath);
+        const { issues, unjudged } = validateSpecQuality(spec.specPath, labels);
+        if (unjudged.length) notSupported.push(unsupportedEntry(relative(projectDir, spec.specPath).replace(/\\/g, '/'), unjudged, labels));
         if (issues.length === 0) {
           passed++;
         } else {
@@ -769,7 +861,7 @@ export function validateSpecKitIntegration(projectDir, config) {
               code: 'SPK003',
               validator: 'specKit',
               severity: 'warn',
-              message: `specs/${spec.name}/spec.md: ${issue}`,
+              message: `${spec.display}/spec.md: ${issue}`,
               location: loc,
               suggestion: { kind: 'fix', text: 'Bring the spec up to the spec-kit spec-template.md shape (sections, FR-/SC- IDs)' },
             }));
@@ -780,7 +872,7 @@ export function validateSpecKitIntegration(projectDir, config) {
           code: 'SPK006',
           validator: 'specKit',
           severity: 'warn',
-          message: `specs/${spec.name}/spec.md: Could not read file`,
+          message: `${spec.display}/spec.md: Could not read file`,
           location: loc,
           suggestion: { kind: 'review', text: 'Check the file exists and is readable (permissions/encoding)' },
         }));
@@ -792,7 +884,8 @@ export function validateSpecKitIntegration(projectDir, config) {
       total++;
       const loc = relative(projectDir, spec.planPath);
       try {
-        const issues = validatePlanQuality(spec.planPath);
+        const { issues, unjudged } = validatePlanQuality(spec.planPath, labels);
+        if (unjudged.length) notSupported.push(unsupportedEntry(relative(projectDir, spec.planPath).replace(/\\/g, '/'), unjudged, labels));
         if (issues.length === 0) {
           passed++;
         } else {
@@ -801,7 +894,7 @@ export function validateSpecKitIntegration(projectDir, config) {
               code: 'SPK004',
               validator: 'specKit',
               severity: 'warn',
-              message: `specs/${spec.name}/plan.md: ${issue}`,
+              message: `${spec.display}/plan.md: ${issue}`,
               location: loc,
               suggestion: { kind: 'fix', text: 'Add the missing section per spec-kit plan-template.md' },
             }));
@@ -812,7 +905,7 @@ export function validateSpecKitIntegration(projectDir, config) {
           code: 'SPK006',
           validator: 'specKit',
           severity: 'warn',
-          message: `specs/${spec.name}/plan.md: Could not read file`,
+          message: `${spec.display}/plan.md: Could not read file`,
           location: loc,
           suggestion: { kind: 'review', text: 'Check the file exists and is readable (permissions/encoding)' },
         }));
@@ -824,7 +917,8 @@ export function validateSpecKitIntegration(projectDir, config) {
       total++;
       const loc = relative(projectDir, spec.tasksPath);
       try {
-        const issues = validateTasksQuality(spec.tasksPath);
+        const { issues, unjudged } = validateTasksQuality(spec.tasksPath, labels);
+        if (unjudged.length) notSupported.push(unsupportedEntry(relative(projectDir, spec.tasksPath).replace(/\\/g, '/'), unjudged, labels));
         if (issues.length === 0) {
           passed++;
         } else {
@@ -833,7 +927,7 @@ export function validateSpecKitIntegration(projectDir, config) {
               code: 'SPK005',
               validator: 'specKit',
               severity: 'warn',
-              message: `specs/${spec.name}/tasks.md: ${issue}`,
+              message: `${spec.display}/tasks.md: ${issue}`,
               location: loc,
               suggestion: { kind: 'fix', text: 'Add a phased breakdown with T-IDs per spec-kit tasks-template.md' },
             }));
@@ -844,7 +938,7 @@ export function validateSpecKitIntegration(projectDir, config) {
           code: 'SPK006',
           validator: 'specKit',
           severity: 'warn',
-          message: `specs/${spec.name}/tasks.md: Could not read file`,
+          message: `${spec.display}/tasks.md: Could not read file`,
           location: loc,
           suggestion: { kind: 'review', text: 'Check the file exists and is readable (permissions/encoding)' },
         }));
@@ -872,7 +966,7 @@ export function validateSpecKitIntegration(projectDir, config) {
         validator: 'specKit',
         severity: 'warn',
         confidence: 'low',
-        message: `specs/${r.spec.name}/tasks.md: ${label} with no implementation evidence — "${text}" (checked: ${ph.tiers.join(', ')})`,
+        message: `${r.spec.display}/tasks.md: ${label} with no implementation evidence — "${text}" (checked: ${ph.tiers.join(', ')})`,
         location: `${r.relPath}:${ph.line}`,
         suggestion: { kind: 'review', text: 'Uncheck the task or land the implementation it claims — a checked task with no artifact is memory corruption for agents' },
       }));
@@ -908,7 +1002,7 @@ export function validateSpecKitIntegration(projectDir, config) {
           // reader's call. (calibrated-finding-channels#FR-021)
           confidence: 'high',
           disposition: 'escalate',
-          message: `specs/${r.spec.name}/tasks.md: ${label} names ${u.paths.length === 1 ? 'a file' : 'files'} this feature never changed — ${paths} — "${text}"`,
+          message: `${r.spec.display}/tasks.md: ${label} names ${u.paths.length === 1 ? 'a file' : 'files'} this feature never changed — ${paths} — "${text}"`,
           location: `${r.relPath}:${u.line}`,
           suggestion: { kind: 'review', text: 'Do the work, correct the task text if it landed elsewhere, or uncheck the task — an existing file is not evidence that this task touched it' },
         }));
@@ -957,28 +1051,98 @@ export function validateSpecKitIntegration(projectDir, config) {
     }
   }
 
+  // ── Check: the spec → plan → tasks chain is connected (docguard.upstream-coverage) ──
+  // Advisory by default (defaultLevel 'info', spec 083): no exit code changes
+  // until a project promotes these codes.
+  const CHAIN_CAP = 10;
+  const caps = { SPK013: 0, SPK014: 0 };
+  const elided = { SPK013: 0, SPK014: 0 };
+  for (const spec of speckit.specs) {
+    if (!spec.hasSpec || !spec.hasTasks || !spec.specPath || !spec.tasksPath) continue;
+    let specText, tasksText, planText = null;
+    try {
+      specText = readFileSync(spec.specPath, 'utf-8');
+      tasksText = readFileSync(spec.tasksPath, 'utf-8');
+      if (spec.hasPlan && spec.planPath) planText = readFileSync(spec.planPath, 'utf-8');
+    } catch { continue; }
+    if (isTerminalStatus(parseLifecycleStatus(specText, labels), labels)) continue;
+    const chain = chainCoverage({ spec: specText, plan: planText, tasks: tasksText });
+    const specRel = relative(projectDir, spec.specPath).replace(/\\/g, '/');
+    const dirRel = specRel.replace(/\/spec\.md$/, '');
+    total++;
+    const before = findings.length;
+    const capped = (code, make) => { if (caps[code] >= CHAIN_CAP) { elided[code]++; return; } caps[code]++; findings.push(mkFinding(make())); };
+    for (const { id, line } of chain.uncovered) {
+      capped('SPK013', () => ({
+        code: 'SPK013', validator: 'specKit', severity: 'warn', confidence: 'high', disposition: 'escalate',
+        message: `${specRel}:${line} — ${id} is defined but neither tasks.md nor plan.md cites it`,
+        location: `${specRel}:${line}`,
+        suggestion: { kind: 'review', text: `Add a task (or a plan decision) that names ${id}, or remove the requirement if it is no longer intended` },
+      }));
+    }
+    for (const { id, line, file } of chain.dangling) {
+      capped('SPK014', () => ({
+        code: 'SPK014', validator: 'specKit', severity: 'warn', confidence: 'high', disposition: 'act',
+        message: `${dirRel}/${file}:${line} — cites ${id}, which spec.md does not define`,
+        location: `${dirRel}/${file}:${line}`,
+        suggestion: { kind: 'fix', text: `Point the reference at the requirement it means (renumbered?), or qualify it with the other spec's ID if it belongs there` },
+      }));
+    }
+    for (const file of chain.floating) {
+      findings.push(mkFinding({
+        code: 'SPK015', validator: 'specKit', severity: 'warn', confidence: 'high', disposition: 'escalate',
+        message: `${dirRel}/${file} names neither its upstream (${file === 'plan.md' ? 'spec.md' : 'plan.md or spec.md'}) nor any requirement ID the spec defines`,
+        location: `${dirRel}/${file}`,
+        suggestion: { kind: 'review', text: `Link the artifact it was made from, or cite the requirement IDs it addresses` },
+      }));
+    }
+    for (const n of chain.storiesUncovered) {
+      findings.push(mkFinding({
+        code: 'SPK016', validator: 'specKit', severity: 'warn', confidence: 'high', disposition: 'escalate',
+        message: `${specRel} — User Story ${n} has no task labeled [US${n}] in tasks.md`,
+        location: specRel,
+        suggestion: { kind: 'review', text: `Plan tasks for User Story ${n} and label them [US${n}], or drop the story from the spec` },
+      }));
+    }
+    if (findings.length === before) passed++;
+  }
+  for (const code of ['SPK013', 'SPK014']) {
+    if (elided[code] > 0) findings.push(mkFinding({
+      code, validator: 'specKit', severity: 'warn', confidence: 'high', disposition: 'escalate',
+      message: `${elided[code]} more ${code} finding(s) elided after the first ${CHAIN_CAP}`,
+      location: 'specs',
+      suggestion: { kind: 'review', text: 'Run `docguard guard --format json` and filter by code to list them all' },
+    }));
+  }
+
   // ── Check: spec numbers are unique (docguard.agent-instruction-budget#FR-005) ──
   // Parallel agents each pick "the next number" from their own checkout.
-  const collisions = detectSpecNumberCollisions(projectDir);
+  const collisions = detectSpecNumberCollisions(projectDir, config);
   if (speckit.specs.length > 0) {
     total++;
     if (collisions.length === 0) passed++;
   }
-  for (const { number, dirs } of collisions) {
+  for (const { number, dirs, paths } of collisions) {
     findings.push(mkFinding({
       code: 'SPK012',
       validator: 'specKit',
       severity: 'warn',
       confidence: 'high',
       disposition: 'act',
-      message: `Spec number ${number} is used by ${dirs.length} feature directories: ${dirs.map(d => `specs/${d}`).join(', ')} — "spec ${number}" is now ambiguous`,
-      location: `specs/${dirs[1]}`,
-      suggestion: { kind: 'fix', text: `Renumber the later feature to the next free number (git mv specs/${dirs[1]} …) and update references to it` },
+      message: `Spec number ${number} is used by ${dirs.length} feature directories: ${paths.join(', ')} — "spec ${number}" is now ambiguous`,
+      location: paths[1],
+      suggestion: { kind: 'fix', text: `Renumber the later feature to the next free number (git mv ${paths[1]} …) and update references to it` },
     }));
   }
 
-  const result = resultFromFindings(findings, { passed, total });
-  return untouchedUnavailable ? { ...result, applicability: { status: 'partial', reason: untouchedUnavailable } } : result;
+  const result = { ...resultFromFindings(findings, { passed, total }), ...specKitContract(total, findings.length > 0) };
+  // spec 104: a spec, plan or tasks file whose sections the language cannot be judged for is listed with the
+  // cause `language-not-supported`; the partial applicability stays for the untouched-history gap only.
+  return {
+    ...result,
+    ...(notSupported.length ? { unexaminedDocuments: notSupported } : {}),
+    ...(untouchedUnavailable ? { applicability: { status: 'partial', reason: untouchedUnavailable } } : {}),
+  };
 }
 
 /**
@@ -988,24 +1152,29 @@ export function validateSpecKitIntegration(projectDir, config) {
  * @implements docguard.agent-instruction-budget#FR-005
  * @returns {{ number: string, dirs: string[] }[]}
  */
-export function detectSpecNumberCollisions(projectDir) {
-  const specsDir = resolve(projectDir, 'specs');
-  if (!existsSync(specsDir)) return [];
-  const byNumber = new Map();
-  let entries = [];
-  try { entries = readdirSync(specsDir, { withFileTypes: true }); } catch { return []; }
-  for (const entry of entries) {
-    if (!entry.isDirectory()) continue;
-    const m = entry.name.match(/^(\d{1,4})-(?!\d{6}-)/);
-    if (!m || /^\d{8}-\d{6}-/.test(entry.name)) continue;
-    const key = String(Number(m[1]));
-    if (!byNumber.has(key)) byNumber.set(key, []);
-    byNumber.get(key).push(entry.name);
+export function detectSpecNumberCollisions(projectDir, config = {}) {
+  // docguard.spec-roots#FR-005: numbering restarts in every root, so numbers are compared within one root.
+  const collisions = [];
+  for (const root of specRoots(projectDir, config, 'legacy')) {
+    if (!existsSync(root.abs)) continue;
+    const byNumber = new Map();
+    let entries = [];
+    try { entries = readdirSync(root.abs, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const m = entry.name.match(/^(\d{1,4})-(?!\d{6}-)/);
+      if (!m || /^\d{8}-\d{6}-/.test(entry.name)) continue;
+      const key = String(Number(m[1]));
+      if (!byNumber.has(key)) byNumber.set(key, []);
+      byNumber.get(key).push(entry.name);
+    }
+    for (const [, dirs] of byNumber) {
+      if (dirs.length < 2) continue;
+      dirs.sort();
+      collisions.push({ number: dirs[0].split('-')[0], dirs, paths: dirs.map(d => `${root.rel}/${d}`) });
+    }
   }
-  return [...byNumber.entries()]
-    .filter(([, dirs]) => dirs.length > 1)
-    .map(([, dirs]) => ({ number: dirs[0].split('-')[0], dirs: dirs.sort() }))
-    .sort((a, b) => Number(a.number) - Number(b.number));
+  return collisions.sort((a, b) => Number(a.number) - Number(b.number) || a.paths[0].localeCompare(b.paths[0]));
 }
 
 // ──── Untouched-Claim Detection (SPK010/SPK011) ────
@@ -1059,36 +1228,143 @@ const MAX_UNTOUCHED_FINDINGS = 10;
  * Returns null when the answer is unknowable (no git, spec never committed)
  * so the caller can stay silent rather than guess.
  */
-export function featureTouchedPaths(projectDir, specDirRel) {
-  if (!isGitRepo(projectDir)) return null;
+export function featureTouchedPaths(projectDir, specDirRel, history = createFeatureHistory(projectDir, { specDirs: [specDirRel] })) {
+  return history.touchedPaths(specDirRel);
+}
+
+/**
+ * The repository's history, read once, answering `featureTouchedPaths` for
+ * every feature of one scan.
+ *
+ * The per-feature questions were three git processes each (the commit that
+ * added the spec directory, the files changed since, the working tree) and the
+ * second walked history from HEAD to that commit, so a scan cost
+ * features x history: 94 features on 585 commits spent ~13 s of one 22 s guard
+ * run, and the budget job (14 guard runs) hit its 6-minute bound. The answers
+ * do not depend on the feature except through the introducing commit, so the
+ * additions are read once for all the spec directories (a pathspec, as the
+ * per-feature question had), the changed files once from the OLDEST
+ * introducing commit's window, and each feature's window is computed in memory:
+ * the commits reachable from HEAD that are not ancestors-or-self of
+ * `<introducing commit>^` (git's `first^..HEAD`, first parent only). A
+ * commit with no parent (a root, or a shallow-clone boundary) has no `^`, so
+ * its window is all of HEAD, as before.
+ *
+ * The read is bounded by what the specs need, not by the repository: history
+ * older than every introducing commit is never listed, so a large repository
+ * whose specs are recent costs what the specs' own lifetime costs. The shared
+ * window is `HEAD` minus the common ancestors of the introducing commits'
+ * parents (their merge bases), which contains every feature's window.
+ *
+ * Scope one history to one scan: it reads the repository when first asked and
+ * never again, so a caller that changes the repository builds a new one.
+ * `commitsRead()` is the number of commits listed, for tests.
+ */
+export function createFeatureHistory(projectDir, { specDirs = null } = {}) {
+  let loaded = null;
+  const MAX_LOG = 64 * 1024 * 1024;
   const run = (args) => {
     try {
-      return execFileSync('git', args, { cwd: projectDir, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 32 * 1024 * 1024 });
+      return execFileSync('git', args, { cwd: projectDir, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: MAX_LOG });
     } catch { return null; }
   };
-  const history = run(['log', '--format=%H', '--diff-filter=A', '--', `:(literal)${specDirRel}`]);
-  if (history === null) return null;
-  const adds = history.split('\n').map(s => s.trim()).filter(Boolean);
-  const first = adds[adds.length - 1];
-  if (!first) return null; // spec never committed — nothing to compare against
-
-  const touched = new Set();
-  // Everything the feature's window changed, the introducing commit included.
-  const names = run(['log', '--name-only', '--format=', `${first}^..HEAD`])
-    ?? run(['log', '--name-only', '--format=', 'HEAD']); // root commit has no parent
-  for (const line of (names || '').split('\n')) {
-    const p = line.trim();
-    if (p) touched.add(p);
-  }
-  // Uncommitted work counts as touched: a task can be genuinely complete in
-  // the working tree before its commit lands.
-  for (const args of [['diff', '--name-only', 'HEAD'], ['ls-files', '--others', '--exclude-standard']]) {
-    for (const line of (run(args) || '').split('\n')) {
-      const p = line.trim();
-      if (p) touched.add(p);
+  const literal = dir => `:(literal)${dir.replace(/\/+$/, '')}`;
+  // `git log --format=%x00<fields> --name-only` → [{ id, parents, files }], newest first.
+  const parseLog = (text, withParents) => {
+    const commits = [];
+    for (const block of text.split('\0').slice(1)) {
+      const lines = block.split('\n');
+      const [id, ...parents] = lines[0].trim().split(' ');
+      commits.push({ id, parents: withParents ? parents.filter(Boolean) : [], files: lines.slice(1).map(l => l.trim()).filter(Boolean) });
     }
-  }
-  return touched;
+    return commits;
+  };
+  const addedUnder = (added, dir) => {
+    const prefix = `${dir.replace(/\/+$/, '')}/`;
+    let first = null;
+    for (const commit of added) if (commit.files.some(f => f.startsWith(prefix))) first = commit; // last = oldest
+    return first;
+  };
+  const load = () => {
+    if (loaded) return loaded;
+    loaded = { repo: isGitRepo(projectDir), added: [], commits: [], byId: new Map(), working: new Set(), readable: false, read: 0 };
+    if (!loaded.repo) return loaded;
+    // --relative: paths as the project directory names them (it may sit below the repository root);
+    // --no-renames: a directory moved in is an addition, as under a pathspec.
+    const pathspec = specDirs && specDirs.length ? ['--', ...specDirs.map(literal)] : [];
+    const adds = run(['log', '--format=%x00%H', '--diff-filter=A', '--name-only', '--no-renames', '--relative', ...pathspec]);
+    if (adds === null) return loaded;
+    loaded.added = parseLog(adds, false);
+
+    // The window every feature's own window lies inside.
+    const firsts = (specDirs || []).map(dir => addedUnder(loaded.added, dir)).filter(Boolean);
+    let range = ['HEAD'];
+    if (specDirs && firsts.length) {
+      const ids = [...new Set(firsts.map(c => c.id))];
+      // One process for every introducing commit's parent (it was one per commit: 76 of the ~210 git processes of
+      // a `specs complete` run on this repository). A commit with no parent, or any failure, fails the whole call,
+      // which is the same fallback as one missing parent: the window is all of HEAD.
+      const resolved = run(['rev-parse', '--quiet', ...ids.map(id => `${id}^`)]);
+      const parents = resolved === null ? [null] : resolved.split('\n').map(line => line.trim()).filter(Boolean);
+      if (resolved !== null && parents.length === ids.length && parents.every(p => /^[0-9a-f]{40,64}$/.test(p))) {
+        const heads = [...new Set(parents)];
+        const common = heads.length === 1 ? heads : (run(['merge-base', '--octopus', '--all', ...heads]) || '').split('\n').map(l => l.trim()).filter(Boolean);
+        if (common.length) range = ['HEAD', ...common.map(c => `^${c}`)];
+      }
+    } else if (specDirs) {
+      range = []; // no spec was ever committed: no window is asked for
+    }
+    const all = range.length ? run(['log', '--format=%x00%H %P', '--name-only', ...range]) : '';
+    // Without the history the window is unknowable: stay silent, never read an empty window as "untouched".
+    if (all === null) return loaded;
+    loaded.readable = true;
+    loaded.commits = parseLog(all, true);
+    loaded.read = loaded.commits.length;
+    loaded.byId = new Map(loaded.commits.map(c => [c.id, c]));
+    // Uncommitted work counts as touched: a task can be genuinely complete in
+    // the working tree before its commit lands.
+    for (const args of [['diff', '--name-only', 'HEAD'], ['ls-files', '--others', '--exclude-standard']]) {
+      for (const line of (run(args) || '').split('\n')) {
+        const p = line.trim();
+        if (p) loaded.working.add(p);
+      }
+    }
+    return loaded;
+  };
+  const ancestorsOrSelf = (byId, start) => {
+    const seen = new Set();
+    const stack = [start];
+    while (stack.length) {
+      const id = stack.pop();
+      if (seen.has(id)) continue;
+      seen.add(id);
+      for (const parent of byId.get(id)?.parents || []) stack.push(parent);
+    }
+    return seen;
+  };
+  return {
+    commitsRead() { return load().read; },
+    touchedPaths(specDirRel) {
+      // A directory outside the set this history was built for gets its own bounded read.
+      if (specDirs && !specDirs.includes(specDirRel)) return createFeatureHistory(projectDir, { specDirs: [specDirRel] }).touchedPaths(specDirRel);
+      const h = load();
+      if (!h.repo || !h.readable) return null;
+      const first = addedUnder(h.added, specDirRel);
+      if (!first) return null; // spec never committed — nothing to compare against
+
+      // The window log starts at the oldest parent, so `first`'s parent may lie outside it (it is then an
+      // ancestor of the common base, and so is everything it reaches: nothing in the log is excluded).
+      const parent = (h.byId.get(first.id) || {}).parents?.[0];
+      const info = h.byId.get(first.id);
+      const excluded = parent && info ? ancestorsOrSelf(h.byId, parent) : new Set();
+      const touched = new Set(h.working);
+      for (const commit of h.commits) {
+        if (excluded.has(commit.id)) continue;
+        for (const f of commit.files) touched.add(f);
+      }
+      return touched;
+    },
+  };
 }
 
 function isDirectory(abs) {
@@ -1103,15 +1379,47 @@ export function touchedWithin(touched, dirRel) {
 }
 
 /**
+ * Claim paths git cannot observe: ignored and untracked, or of unknown ignore
+ * status. Such a file can be created or rewritten without leaving a trace in
+ * history or in `git status`, so its absence from the feature's changes proves
+ * nothing (#597). A tracked file stays observable even under an ignore rule.
+ * Returns null when git cannot answer, so the caller stays silent.
+ *
+ * @implements docguard.consumer-report-precision#FR-004
+ */
+export function unobservablePaths(projectDir, paths) {
+  const out = new Set();
+  if (paths.length === 0) return out;
+  const ignore = gitIgnoredPaths(projectDir, paths);
+  if (ignore === null) return null;
+  const candidates = paths.filter(p => ignore.ignored.has(p) || ignore.unknown.has(p));
+  if (candidates.length === 0) return out;
+  let listed;
+  try {
+    listed = execFileSync('git', ['ls-files', '-z', '--', ...candidates.map(p => `:(literal)${p}`)], {
+      cwd: projectDir, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 32 * 1024 * 1024,
+    }).split('\0').filter(Boolean);
+  } catch { return null; }
+  for (const p of candidates) {
+    const dir = `${p.replace(/\/+$/, '')}/`;
+    if (!listed.some(t => t === p || t.startsWith(dir))) out.add(p);
+  }
+  return out;
+}
+
+/**
  * Checked tasks whose named, existing deliverables this feature never changed.
  *
  * @returns {Array<{spec, relPath, checkedCount, untouched: Array<{id, text, line, paths: string[]}>}>}
  * @implements docguard.calibrated-finding-channels#FR-021
  * @implements docguard.spk010-directory-claims#FR-001
+ * @implements docguard.document-languages#FR-015
  * @implements docguard.spk010-directory-claims#FR-002
+ * @implements docguard.consumer-report-precision#FR-004
  */
 export function detectUntouchedClaims(projectDir, specs) {
   const results = [];
+  const history = createFeatureHistory(projectDir, { specDirs: specs.filter(sp => sp.hasTasks && sp.tasksPath).map(sp => relPosix(projectDir, resolve(sp.tasksPath, '..'))) });
   for (const spec of specs) {
     if (!spec.hasTasks || !spec.tasksPath) continue;
     let content;
@@ -1120,7 +1428,7 @@ export function detectUntouchedClaims(projectDir, specs) {
     if (tasks.length === 0) continue;
 
     const specDirRel = relPosix(projectDir, resolve(spec.tasksPath, '..'));
-    const touched = featureTouchedPaths(projectDir, specDirRel);
+    const touched = featureTouchedPaths(projectDir, specDirRel, history);
     if (touched === null) continue; // unknowable — stay silent
 
     const untouched = [];
@@ -1132,6 +1440,8 @@ export function detectUntouchedClaims(projectDir, specs) {
       // DocGuard's ordinary inline-suppression form, reason required.
       if (lineSuppresses('SPK010', task.text)) continue;
       for (const claim of claims) {
+        // Git internal files (e.g. .git/objects/*.lock) are never product deliverables.
+        if (claim === '.git' || claim.startsWith('.git/')) continue;
         // Paths inside the spec's own directory are the task list itself, not
         // a deliverable the task promised to change.
         if (claim === specDirRel || claim.startsWith(`${specDirRel}/`)) continue;
@@ -1146,6 +1456,12 @@ export function detectUntouchedClaims(projectDir, specs) {
         missed.push(claim);
       }
       if (missed.length > 0) untouched.push({ id: task.id, text: task.text, line: task.line, paths: missed.sort() });
+    }
+    const unobservable = unobservablePaths(projectDir, [...new Set(untouched.flatMap(u => u.paths))]);
+    if (unobservable === null) continue; // unknowable — stay silent
+    if (unobservable.size > 0) {
+      for (const u of untouched) u.paths = u.paths.filter(p => !unobservable.has(p));
+      untouched.splice(0, untouched.length, ...untouched.filter(u => u.paths.length > 0));
     }
     results.push({ spec, relPath: relPosix(projectDir, spec.tasksPath), checkedCount: tasks.length, untouched });
   }

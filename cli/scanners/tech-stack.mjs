@@ -17,11 +17,11 @@
  */
 
 import { join, relative, resolve } from 'node:path';
-import { shouldIgnore, isNonProductPath, walkFiles } from '../shared-ignore.mjs';
+import { DEFAULT_IGNORE_DIRS, shouldIgnore, isNonProductPath, walkFiles } from '../shared-ignore.mjs';
 import { CODE_EXTENSIONS, collectPackageJsons, findDockerManifest, readScannable } from '../shared-source.mjs';
 import { detectEcosystems } from './project-type.mjs';
 
-/** Technologies the tech-stack drift check (DDF001) and `diff` recognise by name. */
+/** Technologies the tech-stack drift check (DDF001) and `diff` recognize by name. */
 export const TECH_PATTERNS = ['React', 'Next.js', 'Vue', 'Angular', 'Svelte', 'Express', 'Fastify', 'Hono',
   'PostgreSQL', 'MySQL', 'MongoDB', 'DynamoDB', 'Redis', 'Prisma', 'Drizzle', 'TypeORM', 'Sequelize',
   'TypeScript', 'Tailwind', 'Docker', 'Terraform'];
@@ -57,7 +57,7 @@ export const UNIVERSAL_TECH = Object.freeze(['Docker', 'Terraform']);
  * technology reached through a generic SDK (boto3, aws-sdk-go v1, the PHP AWS
  * SDK), a build feature (sqlx `postgres`), a PHP extension or a Gradle version
  * catalog leaves no dependency to find, so it is detected when present but
- * never reported as "documented but not found". Node keeps today's behaviour:
+ * never reported as "documented but not found". Node keeps today's behavior:
  * a package.json covers every technology in TECH_PATTERNS.
  */
 const ECOSYSTEM_TECH = {
@@ -179,10 +179,9 @@ const extOf = filePath => (String(filePath).match(/\.[^./\\]+$/) || [''])[0].toL
 /** Lines that are not whole-line comments: a commented-out command is not use. */
 const liveText = content => content.split('\n').filter(line => !COMMENT_LINE_RE.test(line)).join('\n');
 
-const TECH_WALK_IGNORE = new Set([
-  'node_modules', '.git', '.next', 'dist', 'build', 'coverage', '.cache', '__pycache__', '.venv', 'vendor',
-  'docs-canonical', 'docs-implementation', 'templates',
-]);
+// The shared build-output and package-cache set, plus DocGuard's own document homes. Templates are a file kind
+// (specs/100-file-kinds): a scaffolder's `package.json` is not a dependency of this project.
+const TECH_WALK_IGNORE = new Set([...DEFAULT_IGNORE_DIRS, 'docs-canonical', 'docs-implementation']);
 
 /**
  * Everything the tech-stack check needs in one pass:
@@ -244,7 +243,7 @@ export function scanCodeTechnologies(dir, config = {}) {
       const command = DOCKER_COMMAND_RE.exec(text);
       if (command) add('Docker', rel, command[0].replace(/\s+/g, ' ').replace(/^(docker-compose) \w+$/, '$1'), 'source');
     }
-  }, { ignoreDirs: TECH_WALK_IGNORE, keepDot: entry => entry === '.github' || /^\.gitlab-ci\.ya?ml$/.test(entry) });
+  }, { ignoreDirs: TECH_WALK_IGNORE, root: root, config, skipKinds: ['template'], keepDot: entry => entry === '.github' || /^\.gitlab-ci\.ya?ml$/.test(entry) });
 
   return {
     evidence: TECH_PATTERNS.filter(t => found.has(t)).map(t => found.get(t)),

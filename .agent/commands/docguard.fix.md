@@ -16,7 +16,7 @@ You are an AI agent responsible for maintaining documentation quality using DocG
 ## Running DocGuard
 
 Run `docguard` from PATH when it is installed. Otherwise run
-`npx --yes docguard-cli@0.45.1`, the release these instructions ship with, in its
+`npx --yes docguard-cli@0.55.0`, the release these instructions ship with, in its
 place. Every `docguard …` command below means one of the two.
 
 ## Step 1: Mechanical fixes first (no AI judgment needed)
@@ -67,7 +67,7 @@ For each document that needs content:
 docguard fix --doc <name>
 ```
 
-Where `<name>` is: `architecture`, `data-model`, `security`, `test-spec`, `environment`
+Where `<name>` is: `architecture`, `data-model`, `security`, `test-spec`, `environment`, `api-reference` or `glossary`
 
 Read the output carefully — it contains:
 - **RESEARCH STEPS**: Exactly what files to read and commands to run

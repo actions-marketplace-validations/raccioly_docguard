@@ -34,7 +34,8 @@
 
 import { compactGuardResult } from '../shared-guard-json.mjs';
 import { createInterface } from 'node:readline';
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path, { resolve, dirname, basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runGuardInternal } from './guard.mjs';
@@ -47,6 +48,7 @@ import { coverSemanticClaims, evaluateEvidence } from '../evidence/evaluate.mjs'
 import { docsForPath, docStructure, readSection, READ_DEFAULT_BYTES, READ_MAX_BYTES } from '../scanners/doc-references.mjs';
 import { buildTaskContextPacket } from '../scanners/task-context.mjs';
 import { computeAnchorStatus } from '../scanners/anchors.mjs';
+import { searchDocs, lookupRequirement } from '../scanners/mcp-retrieval.mjs';
 import { releaseAge, updateHintText } from '../release-age.mjs';
 
 const _PKG = JSON.parse(readFileSync(resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'package.json'), 'utf-8'));
@@ -125,7 +127,7 @@ const TOOLS = [
   {
     name: 'docguard_verify_evidence',
     title: 'Verify declared evidence',
-    description: 'Evaluate `.docguard-evidence.json` against bounded local sources. Returns explicit verified-within-scope, contradicted, stale, inconclusive, and unsupported states; verification applies only to each selected statement.',
+    description: 'Evaluate `.docguard/evidence.json` (or `.docguard-evidence.json`) against bounded local sources. Returns explicit verified-within-scope, contradicted, stale, inconclusive, and unsupported states; verification applies only to each selected statement.',
     inputSchema: {
       type: 'object',
       properties: { ...PROJECT_DIR_PROP },
@@ -155,7 +157,7 @@ const TOOLS = [
   {
     name: 'docguard_docs_for_path',
     title: 'Docs that describe a file',
-    description: 'Exact answer to "which documentation describes this file?": canonical doc lines that name it (with heading, anchor and section), AGENTS.md/CLAUDE.md/GEMINI.md lines, the @implements/@req IDs it declares, its @doc annotations, and doc sections whose covers= includes it with their review state. Deterministic, bounded, no model.',
+    description: 'Exact answer to "which documentation describes this file?": canonical doc lines that name it (with heading, anchor and section), AGENTS.md/CLAUDE.md/GEMINI.md lines, the @implements/@req IDs it declares, its @doc annotations, doc sections whose covers= includes it with their review state, the referencing docs that are not active (superseded, retired) under docs.lifecycle, and, when a guard run for this exact tree state is cached, the open finding codes of each doc under docs.openFindings. Deterministic, bounded, no model.',
     inputSchema: {
       type: 'object',
       properties: { path: { type: 'string', description: 'Project-relative file path, e.g. src/api/users.ts' }, ...PROJECT_DIR_PROP },
@@ -227,6 +229,36 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: { ...PROJECT_DIR_PROP },
+    },
+    annotations: READONLY_ANNOTATIONS,
+  },
+  {
+    name: 'docguard_search_docs',
+    title: 'Search canonical docs, specs, and instructions',
+    description: 'Bounded full-text search across canonical docs, specs, and agent instruction files. Returns ranked section matches with snippets and docguard_read_section hints. Read-only, deterministic, no model.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Non-empty search query (terms or phrase)' },
+        scope: { type: 'string', enum: ['all', 'canonical', 'specs', 'agent'], description: 'Restrict search to canonical docs, specs, agent files, or all (default)' },
+        limit: { type: 'integer', minimum: 1, maximum: 25, description: 'Maximum ranked section results to return (default 10, max 25)' },
+        ...PROJECT_DIR_PROP,
+      },
+      required: ['query'],
+    },
+    annotations: READONLY_ANNOTATIONS,
+  },
+  {
+    name: 'docguard_requirement',
+    title: 'Look up a requirement and its evidence',
+    description: 'Resolve one requirement ID (e.g. specId#FR-001 or bare FR-001) to its spec/doc definition, registry delivery/approval state, @implements anchors, and @req tests. Read-only, deterministic, no model.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'Full requirement identity (specId#FR-001) or bare ID (FR-001)' },
+        ...PROJECT_DIR_PROP,
+      },
+      required: ['id'],
     },
     annotations: READONLY_ANNOTATIONS,
   },
@@ -324,10 +356,22 @@ function resolveTarget(args, serving) {
   }
   const cfgPath = resolve(dir, '.docguard.json');
   if (existsSync(cfgPath)) {
+    let cfgStat = null;
+    try { cfgStat = lstatSync(cfgPath); } catch { /* ignore */ }
+    if (cfgStat?.isSymbolicLink()) {
+      const cfgReal = realish(cfgPath);
+      if (!serving.roots.some((root) => isWithinRoot(root, cfgReal))) {
+        throw new Error(`Cannot read .docguard.json: symlink target is outside served roots.`);
+      }
+    }
     try { JSON.parse(readFileSync(cfgPath, 'utf-8')); }
     catch (e) { throw new Error(`Cannot parse ${cfgPath}: ${e.message}`); }
   }
-  return { dir, config: loadConfig(dir) };
+  try {
+    return { dir, config: loadConfig(dir, { throwOnError: true }) };
+  } catch (e) {
+    throw new Error(`Invalid .docguard.json in ${dir}: ${e.message}`);
+  }
 }
 
 const TOOL_HANDLERS = {
@@ -414,9 +458,16 @@ const TOOL_HANDLERS = {
     const spec = args && typeof args.spec === 'string' ? args.spec : null;
     const file = args && typeof args.file === 'string' ? args.file : null;
     const links = computed.links.filter(l => (!spec || l.specId === spec) && (!file || l.file === file));
+    const filteredSummary = (spec || file) ? {
+      ...computed.summary,
+      links: links.length,
+      ok: links.filter(l => l.state === 'ok').length,
+      changed: links.filter(l => l.state === 'changed' || l.state === 'suspect').length,
+      lost: computed.lost.filter(l => (!spec || l.requirement.startsWith(`${spec}#`)) && (!file || l.file === file)).length,
+    } : computed.summary;
     return {
       activated: computed.activated,
-      summary: { ...computed.summary, links: links.length },
+      summary: filteredSummary,
       links: links.slice(0, 200).map(({ entry, ...rest }) => rest),
       lost: computed.lost.filter(l => (!spec || l.requirement.startsWith(`${spec}#`)) && (!file || l.file === file)).slice(0, 100).map(({ entry, ...rest }) => rest),
       truncated: links.length > 200,
@@ -440,6 +491,10 @@ const TOOL_HANDLERS = {
         findings: (Array.isArray(v.findings) ? v.findings : []).map((f) => ({
           code: f.code,
           severity: f.severity,
+          effectiveSeverity: f.effectiveSeverity || f.severity,
+          confidence: f.confidence,
+          disposition: f.disposition,
+          evidence: f.evidence,
           message: f.message,
           location: f.location,
           suggestion: f.suggestion,
@@ -447,14 +502,35 @@ const TOOL_HANDLERS = {
       }));
     return {
       status: data.status,
+      exitCode: data.exitCode,
+      outcome: data.outcome,
       errors: data.errors,
+      effectiveErrors: data.effectiveErrors,
       warnings: data.warnings,
+      strict: data.strict,
+      verdicts: data.verdicts,
       nextStep: data.nextStep,
       problems,
-      hint: problems.length === 0
+      hint: data.exitCode === 0 && problems.length === 0
         ? 'Nothing to fix — guard is clean.'
-        : 'Fix errors first, then warnings. Use docguard_explain with a finding code for the full remediation help.',
+        : data.exitCode === 4 && problems.length === 0
+          ? 'Guard exited 4 (strict/required check unexamined or undecided). Inspect `strict` and `verdicts` fields for the Adopt steps.'
+          : 'Fix errors first, then warnings. Use docguard_explain with a finding code for the full remediation help.',
     };
+  },
+
+  docguard_search_docs(args, serving) {
+    const { dir, config } = resolveTarget(args, serving);
+    const query = args && typeof args.query === 'string' ? args.query : '';
+    const scope = args && typeof args.scope === 'string' ? args.scope : 'all';
+    const limit = args && args.limit !== undefined ? Number(args.limit) : undefined;
+    return searchDocs(dir, config, { query, scope, limit });
+  },
+
+  docguard_requirement(args, serving) {
+    const { dir, config } = resolveTarget(args, serving);
+    const id = args && typeof args.id === 'string' ? args.id : '';
+    return lookupRequirement(dir, config, { id });
   },
 };
 
@@ -471,10 +547,11 @@ function dispatchMessage(msg, serving) {
     return error(msg && msg.id !== undefined ? msg.id : null, E_INVALID_REQUEST, 'Invalid Request');
   }
   const { id, method, params } = msg;
-  const isNotification = id === undefined || id === null;
+  const isNotification = !Object.hasOwn(msg, 'id');
 
   switch (method) {
     case 'initialize': {
+      if (isNotification) return null;
       // docguard.update-awareness#FR-004: computed per session, so a server
       // left running for weeks reports its current age to each new client.
       const instructions = updateHintText(releaseAge(), 'mcp');
@@ -486,10 +563,11 @@ function dispatchMessage(msg, serving) {
       });
     }
     case 'ping':
-      return result(id, {});
+      return isNotification ? null : result(id, {});
     case 'tools/list':
-      return result(id, { tools: TOOLS });
+      return isNotification ? null : result(id, { tools: TOOLS });
     case 'tools/call': {
+      if (isNotification) return null;
       const handler = TOOL_HANDLERS[params?.name];
       if (!handler) return error(id, E_INVALID_PARAMS, `Unknown tool: ${params?.name}`);
       // In-tool failures are tool RESULTS (isError), not protocol errors —
@@ -502,7 +580,7 @@ function dispatchMessage(msg, serving) {
       }
     }
     default:
-      // Notifications (initialized, cancelled, …) get no response by spec.
+      // Notifications (initialized, canceled, …) get no response by spec.
       if (isNotification) return null;
       return error(id, E_METHOD_NOT_FOUND, `Method not found: ${method}`);
   }
@@ -587,22 +665,61 @@ export function runMcp(projectDir, _config, flags = {}) {
 
 const HTTP_BODY_CAP = 4 * 1024 * 1024; // 4 MiB — guard payloads are large but bounded
 
+function normalizeBindHost(rawHost) {
+  const value = String(rawHost || '').trim();
+  if (value.startsWith('[') && value.endsWith(']')) {
+    return value.slice(1, -1).toLowerCase();
+  }
+  return value.toLowerCase();
+}
+
+function parseHostHeader(rawHost) {
+  const value = String(rawHost || '').trim();
+  if (value.startsWith('[')) {
+    const end = value.indexOf(']');
+    if (end >= 0) return value.slice(1, end).toLowerCase();
+  }
+  const firstColon = value.indexOf(':');
+  if (firstColon >= 0 && firstColon === value.lastIndexOf(':')) {
+    return value.slice(0, firstColon).toLowerCase();
+  }
+  return value.toLowerCase();
+}
+
+const IPV4_LOOPBACK_RE = /^127\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
+
 function isLoopbackHost(host) {
-  return host === '127.0.0.1' || host === 'localhost' || host === '::1';
+  const clean = normalizeBindHost(host);
+  if (!clean) return false;
+  if (clean === 'localhost' || clean === '::1' || clean === '0:0:0:0:0:0:0:1') return true;
+  if (IPV4_LOOPBACK_RE.test(clean)) return true;
+  if (clean.startsWith('::ffff:') && IPV4_LOOPBACK_RE.test(clean.slice(7))) return true;
+  return false;
+}
+
+function isWildcardHost(host) {
+  const clean = normalizeBindHost(host);
+  return clean === '0.0.0.0' || clean === '::' || clean === '';
+}
+
+function constantTimeMatch(actual, expected) {
+  const a = createHash('sha256').update(String(actual)).digest();
+  const b = createHash('sha256').update(String(expected)).digest();
+  return timingSafeEqual(a, b);
 }
 
 async function runMcpHttp(serving, flags) {
   const { createServer } = await import('node:http');
   const { randomUUID } = await import('node:crypto');
 
-  const host = flags.host || '127.0.0.1';
+  const bindHost = normalizeBindHost(flags.host || '127.0.0.1') || '127.0.0.1';
   const port = Number.isFinite(Number(flags.port)) && Number(flags.port) >= 0 ? Number(flags.port) : 8585;
   const mountPath = flags.path || '/mcp';
   const apiKey = flags.apiKey || process.env.DOCGUARD_API_KEY || '';
 
-  if (!isLoopbackHost(host) && !apiKey) {
+  if (!isLoopbackHost(bindHost) && !apiKey) {
     process.stderr.write(
-      `docguard mcp: refusing to bind ${host} without an API key.\n` +
+      `docguard mcp: refusing to bind ${bindHost} without an API key.\n` +
       `Exposing the server beyond localhost requires --api-key <key> (or DOCGUARD_API_KEY).\n`);
     process.exitCode = 1;
     return;
@@ -612,7 +729,25 @@ async function runMcpHttp(serving, flags) {
     if (!apiKey) return true;
     const auth = req.headers['authorization'] || '';
     const xkey = req.headers['x-api-key'] || '';
-    return auth === `Bearer ${apiKey}` || xkey === apiKey;
+    return constantTimeMatch(auth, `Bearer ${apiKey}`) || constantTimeMatch(xkey, apiKey);
+  };
+
+  const rawAllowedHosts = flags.allowedHosts || process.env.DOCGUARD_ALLOWED_HOSTS || '';
+  const allowedHosts = new Set(
+    String(rawAllowedHosts)
+      .split(',')
+      .map(h => parseHostHeader(h))
+      .filter(Boolean),
+  );
+
+  const hostAllowed = (req) => {
+    const rawHost = req.headers['host'];
+    if (!rawHost) return true;
+    const hostname = parseHostHeader(rawHost);
+    if (allowedHosts.size > 0) return allowedHosts.has(hostname);
+    if (isLoopbackHost(bindHost)) return isLoopbackHost(hostname);
+    if (isWildcardHost(bindHost) && apiKey) return true;
+    return hostname === bindHost;
   };
 
   const originAllowed = (req) => {
@@ -620,39 +755,56 @@ async function runMcpHttp(serving, flags) {
     if (!origin) return true; // non-browser clients (MCP SDKs, curl) send none
     try {
       const o = new URL(origin);
-      return isLoopbackHost(o.hostname);
+      return isLoopbackHost(normalizeBindHost(o.hostname));
     } catch { return false; }
   };
 
   const server = createServer((req, res) => {
     const answer = (status, body, headers = {}) => {
-      res.writeHead(status, { 'content-type': 'application/json', ...headers });
+      if (res.writableEnded) return;
+      const baseHeaders = body === undefined ? headers : { 'content-type': 'application/json', ...headers };
+      res.writeHead(status, baseHeaders);
       res.end(body === undefined ? '' : JSON.stringify(body));
     };
 
     const url = (req.url || '').split('?')[0];
     if (url !== mountPath) return answer(404, { error: 'not found' });
-    if (!originAllowed(req)) return answer(403, { error: 'origin not allowed' });
+    if (!hostAllowed(req) || !originAllowed(req)) return answer(403, { error: 'origin not allowed' });
     if (!authorized(req)) return answer(401, { error: 'unauthorized' }, { 'www-authenticate': 'Bearer' });
 
     if (req.method === 'GET') return answer(405, { error: 'SSE stream not offered — POST JSON-RPC to this endpoint' }, { allow: 'POST, DELETE' });
     if (req.method === 'DELETE') return answer(200, {}); // stateless — nothing to end
     if (req.method !== 'POST') return answer(405, { error: 'method not allowed' }, { allow: 'POST, DELETE' });
 
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    if (contentType && !contentType.startsWith('application/json')) {
+      return answer(415, { error: 'unsupported media type: expected application/json' });
+    }
+
     let size = 0;
+    let tooLarge = false;
     const chunks = [];
     req.on('data', (c) => {
+      if (tooLarge || res.writableEnded) return;
       size += c.length;
-      if (size > HTTP_BODY_CAP) { answer(413, { error: 'payload too large' }); req.destroy(); return; }
+      if (size > HTTP_BODY_CAP) {
+        tooLarge = true;
+        answer(413, { error: 'payload too large' });
+        req.destroy();
+        return;
+      }
       chunks.push(c);
     });
     req.on('end', () => {
-      if (res.writableEnded) return;
+      if (tooLarge || res.writableEnded) return;
       let parsed;
       try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8')); }
       catch { return answer(400, { jsonrpc: '2.0', id: null, error: { code: E_PARSE, message: 'Parse error' } }); }
 
       try {
+        if (Array.isArray(parsed) && parsed.length === 0) {
+          return answer(400, { jsonrpc: '2.0', id: null, error: { code: E_INVALID_REQUEST, message: 'Invalid Request' } });
+        }
         const messages = Array.isArray(parsed) ? parsed : [parsed];
         const responses = messages.map((m) => dispatchMessage(m, serving)).filter(Boolean);
         // New sessions get an id on initialize; we accept any/none afterwards.
@@ -668,10 +820,16 @@ async function runMcpHttp(serving, flags) {
   });
 
   return new Promise((done) => {
-    server.listen(port, host, () => {
+    server.on('error', (err) => {
+      process.stderr.write(`docguard mcp: server error: ${err.message}\n`);
+      process.exitCode = 1;
+      done();
+    });
+    server.listen(port, bindHost, () => {
       const addr = server.address();
+      const displayHost = bindHost.includes(':') ? `[${bindHost}]` : bindHost;
       process.stderr.write(
-        `docguard mcp v${_PKG.version} — Streamable HTTP on http://${host}:${addr.port}${mountPath} ` +
+        `docguard mcp v${_PKG.version} — Streamable HTTP on http://${displayHost}:${addr.port}${mountPath} ` +
         `(project: ${serving.dir}; roots: ${serving.roots.join(', ')}${apiKey ? '; api-key required' : '; loopback only'})\n`);
     });
     server.on('close', () => done());

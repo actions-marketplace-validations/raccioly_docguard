@@ -1,3 +1,4 @@
+import { enforcementClosingLines, enforcementToWrite, modeAfterInit, freshProjectLines, parseEnforcementFlag, parseWizardAnswer, WIZARD_QUESTION } from '../init-enforcement.mjs';
 import { assertDefaultDocWrites } from '../shared-doc-roles.mjs';
 /**
  * Init Command — Initialize CDD documentation from templates
@@ -18,14 +19,21 @@ import { createInterface } from 'node:readline';
 import { execSync } from 'node:child_process';
 import { c, PROFILES, CURRENT_SCHEMA_VERSION } from '../shared.mjs';
 import { detectCanonicalLayout, applyDocRoles, mappedDefaultPaths } from '../shared-doc-roles.mjs';
-import { autoDetectProjectType, getProjectTypeDefaults } from '../config.mjs';
+import { autoDetectProjectType, getProjectTypeDefaults, loadConfig } from '../config.mjs';
 import { hasE2ESuite } from '../shared-source.mjs';
 import { detectProjectProfile } from '../scanners/project-type.mjs';
 import { ensureSkills, detectAgentMode } from '../ensure-skills.mjs';
 import { delegateSpecKitInit, MIN_SPEC_KIT_VERSION } from '../spec-kit-delegation.mjs';
 import { readAgentSurface, readIntegrationLayout, readExtensionCommands, agentCommand, commandHint } from '../agent-surface.mjs';
 import { safeWrite } from '../writers/generate-io.mjs';
+import { labelContext } from '../shared-labels.mjs';
+import { languageReadyScaffold } from '../shared-scaffold.mjs';
 import { buildMemoryPlan } from '../scanners/memory-plan.mjs';
+import { glossaryPath, starterGlossary } from '../shared-glossary.mjs';
+import { CODE_EXTENSIONS as LANGUAGE_CODE_EXTENSIONS } from '../shared-languages.mjs';
+import { runGuardInternal } from './guard.mjs';
+import { saveBaseline, BASELINE_FILE } from '../writers/baseline.mjs';
+import { resolveStatePath } from '../shared-state-paths.mjs';
 
 // v0.20: scaffolder names that can be passed via `init --with <name>` and
 // dispatched to their writers. CI scaffolding is distinct from the standalone
@@ -34,11 +42,33 @@ const SCAFFOLDER_DISPATCH = {
   __proto__: null,
   agents:  async (dir, cfg, flags) => (await import('./agents.mjs')).runAgents(dir, cfg, flags),
   hooks:   async (dir, cfg, flags) => (await import('./hooks.mjs')).runHooks(dir, cfg, flags),
-  ci:      (dir, cfg, flags) => scaffoldCI(dir, flags),
+  ci:      (dir, cfg, flags) => scaffoldCI(dir, flags, cfg),
   badge:   async (dir, cfg, flags) => (await import('./badge.mjs')).runBadge(dir, cfg, flags),
   llms:    async (dir, cfg, flags) => (await import('./llms.mjs')).runLlms(dir, cfg, flags),
   publish: async (dir, cfg, flags) => (await import('./publish.mjs')).runPublish(dir, cfg, flags),
+  glossary: (dir, cfg) => scaffoldGlossary(dir, cfg),
 };
+
+/**
+ * Write the starter glossary (docguard.glossary-and-plain-writing FR-017) at the configured path,
+ * default docs/GLOSSARY.md. It never overwrites, `--force` included: a glossary is the project's own
+ * decisions, so an existing file (or a symlink, which could lead outside the project) is left alone
+ * and the command says so.
+ * @implements docguard.glossary-and-plain-writing#FR-017
+ * @returns {boolean} whether a file was written
+ */
+function scaffoldGlossary(projectDir, config) {
+  const target = glossaryPath(projectDir, config);
+  let present = target.exists;
+  if (!present) { try { lstatSync(target.abs); present = true; } catch { /* nothing there */ } }
+  if (present) {
+    console.log(`  ${c.dim}⏭️  ${target.rel} exists; left alone${c.reset}`);
+    return false;
+  }
+  safeWrite(target.abs, starterGlossary(projectDir, config));
+  console.log(`  ${c.green}✅ ${target.rel} created${c.reset} ${c.dim}(a Use and Avoid table; proposals from your documents are in a comment)${c.reset}`);
+  return true;
+}
 
 /**
  * Run one or more scaffolders after init has completed.
@@ -46,7 +76,7 @@ const SCAFFOLDER_DISPATCH = {
  * Each scaffolder runs in sequence; if one throws, the rest are skipped
  * (matches the standalone command's failure semantics).
  */
-async function runScaffolders(projectDir, config, flags, names) {
+async function runScaffolders(projectDir, config, flags, names, { quietHeader = false } = {}) {
   const unknown = names.filter(n => !SCAFFOLDER_DISPATCH[n]);
   if (unknown.length > 0) {
     console.error(`${c.red}Unknown --with target(s): ${unknown.join(', ')}${c.reset}`);
@@ -54,10 +84,10 @@ async function runScaffolders(projectDir, config, flags, names) {
     process.exit(1);
   }
 
-  console.log(`\n${c.bold}🧰 Scaffolders:${c.reset} ${c.cyan}${names.join(', ')}${c.reset}\n`);
+  if (!quietHeader) console.log(`\n${c.bold}🧰 Scaffolders:${c.reset} ${c.cyan}${names.join(', ')}${c.reset}\n`);
 
   for (const name of names) {
-    console.log(`${c.dim}── ${name} ───────────────────────────────────────${c.reset}`);
+    if (!quietHeader) console.log(`${c.dim}── ${name} ───────────────────────────────────────${c.reset}`);
     try {
       await SCAFFOLDER_DISPATCH[name](projectDir, config, flags);
     } catch (err) {
@@ -75,7 +105,60 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
 const TEMPLATES_DIR = resolve(__dirname, '../../templates');
 
-function scaffoldCI(projectDir, flags) {
+/**
+ * `init --with ci` (docguard.lifecycle-visibility#FR-007): a workflow written where none existed is a ratcheted gate:
+ * `docguard ci --fail-on-warning` over a baseline of today's findings, so existing warnings stay accepted and a new
+ * one fails. An existing workflow is left alone (and replaced as before only with --force, without the ratchet);
+ * an existing baseline is never rewritten. `upgrade` writes neither.
+ * @implements docguard.lifecycle-visibility#FR-007
+ */
+export function ratchetedWorkflow(template, baselineFile = BASELINE_FILE) {
+  const gate = 'docguard ci --format json --threshold 70 --no-history';
+  if (!template.includes(gate)) throw new Error('CI template no longer carries the expected `docguard ci` call; update ratchetedWorkflow.');
+  return template.replace(gate, `${gate} --fail-on-warning`)
+    .replace('          # Exit 4 (strict enforcement', `          # Warning gate: ${baselineFile} accepts today's findings, and --fail-on-warning fails a new one.\n          # Accept a finding on purpose with \`docguard guard --update-baseline\` and commit the file.\n          # Exit 4 (strict enforcement`);
+}
+
+function scaffoldTemplateFile(projectDir, templateName, destRel, labels) {
+  const destPath = resolve(projectDir, destRel);
+  const templatePath = resolve(TEMPLATES_DIR, templateName);
+  if (existsSync(destPath)) return 'exists';
+  const destDir = dirname(destPath);
+  if (!existsSync(destDir)) mkdirSync(destDir, { recursive: true });
+  if (!existsSync(templatePath)) return 'missing-template';
+  const content = readFileSync(templatePath, 'utf-8');
+  const today = new Date().toISOString().split('T')[0];
+  let processed = content.replace(/YYYY-MM-DD/g, today);
+  if (destRel.startsWith('docs-canonical/') && !/docguard:last-reviewed/.test(processed)) {
+    processed = stampLastReviewed(processed, today);
+  }
+  writeFileSync(destPath, languageReadyScaffold(destRel, processed, labels), 'utf-8');
+  return 'created';
+}
+
+function captureInitBaseline(projectDir, flags = {}) {
+  const existing = resolveStatePath(projectDir, 'baseline');
+  if (existing.exists && !flags.force) {
+    console.log(`  ${c.dim}⏭️  Existing baseline preserved at ${existing.rel}; pass --force or run \`docguard guard --update-baseline\` to replace it${c.reset}\n`);
+    return;
+  }
+  try {
+    const freshConfig = loadConfig(projectDir);
+    const data = runGuardInternal(projectDir, { ...freshConfig, baseline: false });
+    const gaps = data.verdicts?.gaps || [];
+    if (gaps.length > 0) {
+      const ops = [...new Set(gaps.map(g => g.operation || 'observation'))].join(', ');
+      console.log(`  ${c.yellow}⚠${c.reset}  Baseline not written: ${gaps.length} observation(s) failed (${ops}), so some findings were withheld; run \`docguard guard --update-baseline\` once healthy\n`);
+      return;
+    }
+    const count = saveBaseline(projectDir, data.findings || []);
+    console.log(`  ${c.green}✅${c.reset} Captured baseline: ${count} finding(s) recorded (${c.dim}they no longer fail \`docguard guard\`; a check that examined nothing still exits 4${c.reset})\n`);
+  } catch (err) {
+    console.log(`  ${c.yellow}⚠${c.reset}  Baseline not written (${err.message}); run \`docguard guard --update-baseline\`\n`);
+  }
+}
+
+function scaffoldCI(projectDir, flags, config = null) {
   // Resolve the user's root once (e.g. macOS /tmp), then refuse symlinks in
   // every destination component, including the backup safeWrite will use.
   const root = realpathSync(projectDir);
@@ -104,12 +187,30 @@ function scaffoldCI(projectDir, flags) {
   }
   // Copy literally: the starter's fixed package pin is release-tested, and
   // GitHub expressions must not go through canonical-doc interpolation.
-  const content = readFileSync(resolve(TEMPLATES_DIR, 'ci/github-actions.yml'), 'utf-8');
+  let content = readFileSync(resolve(TEMPLATES_DIR, 'ci/github-actions.yml'), 'utf-8');
+  const ratchet = !existing;
+  if (ratchet) content = ratchetedWorkflow(content, resolveStatePath(projectDir, 'baseline').rel);
   // safeWrite's generic backup is best-effort and skips empty files. Here a
   // forced replacement requires a successful backup, including empty files.
   if (existing) copyFileSync(target, target + '.bak');
   safeWrite(target, content);
-  console.log(`  ${c.green}✅ .github/workflows/docguard.yml ${existing ? 'replaced (backup: docguard.yml.bak)' : 'created'}${c.reset}`);
+  console.log(`  ${c.green}✅ .github/workflows/docguard.yml ${existing ? 'replaced (backup: docguard.yml.bak)' : 'created, gated with --fail-on-warning'}${c.reset}`);
+  const existingBaseline = resolveStatePath(projectDir, 'baseline');
+  if (ratchet && !existingBaseline.exists) {
+    try {
+      const data = runGuardInternal(projectDir, { ...(config || {}), baseline: false });
+      const gaps = data.verdicts?.gaps || [];
+      if (gaps.length > 0) {
+        const ops = [...new Set(gaps.map(g => g.operation || 'observation'))].join(', ');
+        console.log(`  ${c.yellow}⚠ ${existingBaseline.rel} not written (${gaps.length} observation(s) failed: ${ops}); run \`docguard guard --update-baseline\` before the first pipeline run${c.reset}`);
+      } else {
+        const n = saveBaseline(projectDir, data.findings || []);
+        console.log(`  ${c.green}✅ ${existingBaseline.rel} written (${n} finding(s) accepted as they are today); commit it with the workflow${c.reset}`);
+      }
+    } catch (err) {
+      console.log(`  ${c.yellow}⚠ ${existingBaseline.rel} not written (${err.message}); run \`docguard guard --update-baseline\` before the first pipeline run${c.reset}`);
+    }
+  }
 }
 
 /**
@@ -202,7 +303,7 @@ async function confirmCanonicalLocation(projectDir, flags) {
  * smart path, so both record the same facts.
  * @implements docguard.output-ux#FR-007
  */
-function buildInitConfig({ projectDir, config, profileName, profile, detectedType, canonical, adoptedOrConfiguredRoles = {} }) {
+function buildInitConfig({ projectDir, config, profileName, profile, detectedType, canonical, adoptedOrConfiguredRoles = {}, enforcement = null, pointersOnly = false }) {
   // Shared with runtime config loading, so a type means the same thing wherever
   // it is decided. Only the four documented booleans are written.
   const shared = getProjectTypeDefaults(detectedType);
@@ -222,6 +323,9 @@ function buildInitConfig({ projectDir, config, profileName, profile, detectedTyp
     projectName: config.projectName,
     version: CURRENT_SCHEMA_VERSION, // single source of truth (shared.mjs) — never hardcode
     profile: profileName,
+    // Written only for an explicit choice (`--enforcement`, or a wizard answer that is not the default).
+    ...(enforcement ? { enforcement } : {}),
+    ...(pointersOnly ? { codeComments: { mode: 'pointers-only' } } : {}),
     projectType: detectedType,
     projectTypeConfig: ptc,
     // Present only for a mapped layout; a default layout needs no docs.roles.
@@ -233,14 +337,14 @@ function buildInitConfig({ projectDir, config, profileName, profile, detectedTyp
     requiredFiles: {
       canonical: [...canonical, ...Object.values(adoptedOrConfiguredRoles)].sort(),
     },
+    // Init writes no `false` entry (FR-003): under strict such an entry switches nothing off, and under standard a
+    // `false` the person never chose would silently disable a check. Architecture and security are left to the mode.
     validators: profile.validators || {
       structure: true,
       docsSync: true,
       drift: true,
       changelog: true,
-      architecture: false,
       testSpec: true,
-      security: false,
       environment: true,
       freshness: true,
     },
@@ -284,7 +388,7 @@ const PYTHON_WEB_FRAMEWORKS = new Set(['Django', 'Flask', 'FastAPI', 'Starlette'
 
 function shouldRunGenerate(projectDir, flags) {
   if (flags.skeleton)        return false; // explicit opt-out
-  if (flags.skipPrompts)     return false; // non-interactive (CI) keeps deterministic skeleton path
+  if (flags.skipPrompts && !flags.write) return false; // non-interactive (CI) keeps deterministic skeleton path unless --write requests Smart Mode
   if (flags.wizard)          return false; // wizard has its own scan step
   if (flags.profile)         return false; // explicit profile = user knows what they want
   if (flags.fix)             return false; // --fix = deterministic create-missing-from-templates (headless)
@@ -319,7 +423,7 @@ function shouldRunGenerate(projectDir, flags) {
   // Fallback: count source files at top level (Python / Rust / Go projects
   // often don't use src/ — files live at the root).
   try {
-    const exts = ['.py', '.rs', '.go', '.java', '.rb', '.ts', '.tsx', '.mjs', '.js'];
+    const exts = [...LANGUAGE_CODE_EXTENSIONS]; // specs/107-language-registry
     const topLevel = readdirSync(projectDir).filter(f => {
       return exts.some(e => f.endsWith(e));
     });
@@ -458,6 +562,15 @@ function countSpecKitWrites(projectDir, sinceMs, docguardWritten = []) {
 
 export async function runInit(projectDir, configArg, flags) {
   let config = configArg;
+  // `--enforcement` is checked before anything is written.
+  let flagMode = null;
+  if (flags.enforcement !== undefined) {
+    try { flagMode = parseEnforcementFlag(flags.enforcement); } catch (e) {
+      console.error(`${c.red}${e.message}${c.reset}`);
+      process.exitCode = 1;
+      return;
+    }
+  }
   // `--list` is read-only inventory owned by the hooks scaffolder. Routing it
   // through normal init can start prompts or create documentation before the
   // requested inventory is shown, which violates the command's read-only intent.
@@ -469,6 +582,22 @@ export async function runInit(projectDir, configArg, flags) {
     }
     const { runHooks } = await import('./hooks.mjs');
     return runHooks(projectDir, config, flags);
+  }
+  // `--with` in a project that is already set up (it has .docguard.json) runs only the
+  // named scaffolders: `init --with hooks` installs the hook and asks nothing about
+  // documents. `init --with agents --sync|--check` is the replacement for
+  // `docguard agents --sync|--check` and never scaffolds, set up or not.
+  const withTargets = Array.isArray(flags.with) ? flags.with : [];
+  const agentsMaintenance = withTargets.length === 1 && withTargets[0] === 'agents' && (flags.sync || flags.check);
+  if (withTargets.length > 0 && (agentsMaintenance || existsSync(resolve(projectDir, '.docguard.json')))) {
+    await runScaffolders(projectDir, config, flags, withTargets, { quietHeader: agentsMaintenance });
+    // Every alias that runs init keeps the project's DocGuard skills and commands current
+    // (docguard.read-only-commands#FR-001). A hook install and agent-file maintenance
+    // write only what they name.
+    if (!agentsMaintenance && withTargets.some(t => t !== 'hooks')) {
+      ensureSkills(projectDir, { ...flags, noSpecKit: true, specKitHandled: true }, readAgentSurface(projectDir));
+    }
+    return;
   }
   // Ask where the documents live before creating any. The adopted mapping has
   // to reach the in-memory config as well: the skeleton path below reads it,
@@ -509,23 +638,39 @@ export async function runInit(projectDir, configArg, flags) {
     console.log(`${c.dim}   canonical docs from your code instead of dumping a blank skeleton.${c.reset}`);
     console.log(`${c.dim}   (Opt out: ${c.cyan}docguard init --skeleton${c.dim} for the blank-template path.)${c.reset}\n`);
     const { runGenerate } = await import('./generate.mjs');
-    const result = await runGenerate(projectDir, config, { ...flags, plan: true });
+    const result = await runGenerate(projectDir, config, { ...flags, plan: true, write: Boolean(flags.write) });
+    if (flags.write) {
+      const labels = labelContext(config);
+      for (const [tmpl, dest] of [['CHANGELOG.md.template', 'CHANGELOG.md'], ['DRIFT-LOG.md.template', 'DRIFT-LOG.md']]) {
+        if (scaffoldTemplateFile(projectDir, tmpl, dest, labels) === 'created') {
+          console.log(`  ${c.green}✅${c.reset} Created: ${c.cyan}${dest}${c.reset}`);
+        }
+      }
+    }
     // docguard.output-ux#FR-007: the plan is a preview, but the project is now
     // adopted. Without a config every later command said "run docguard init"
     // and guard exited 3 for a project that had just run it.
     const smartConfigPath = resolve(projectDir, '.docguard.json');
     if (!existsSync(smartConfigPath)) {
-      const plan = buildMemoryPlan(projectDir, config);
+      const plan = result?.plan || buildMemoryPlan(projectDir, config);
       const canonical = plan.docs.map(d => d.path).filter(p => p.startsWith('docs-canonical/'));
       const detectedType = autoDetectProjectType(projectDir);
       const inferred = buildInitConfig({
         projectDir, config, profileName: 'standard', profile: PROFILES.standard, detectedType, canonical,
         adoptedOrConfiguredRoles: { ...(config.docs?.roles || {}) },
+        enforcement: enforcementToWrite({ flagMode }),
+        pointersOnly: Boolean(flags.pointersOnly || flags['pointers-only']),
       });
       writeFileSync(smartConfigPath, JSON.stringify(inferred, null, 2) + '\n', 'utf-8');
       console.log(`  ${c.green}✅${c.reset} Created: ${c.cyan}.docguard.json${c.reset} ${c.dim}(profile: standard, type: ${detectedType}, ${canonical.length} canonical doc(s) from the plan)${c.reset}\n`);
+      for (const line of enforcementClosingLines(modeAfterInit(enforcementToWrite({ flagMode })), { written: Boolean(flagMode) })) console.log(`  ${c.dim}${line}${c.reset}`);
     } else {
       console.log(`  ${c.yellow}⏭️${c.reset}  .docguard.json ${c.dim}(already exists)${c.reset}\n`);
+    }
+    if (!flags.write) {
+      console.log(`  ${c.dim}Next: run \`docguard generate --plan --write\` (or \`docguard init --write\`) to write the scanned docs above, then \`docguard guard\`.${c.reset}\n`);
+    } else if (flags.baseline) {
+      captureInitBaseline(projectDir, flags);
     }
     // Smart init still honors explicit workflow/scaffolder requests after the
     // plan, with the same ordering and stop-on-failure semantics as skeletons.
@@ -573,6 +718,7 @@ export async function runInit(projectDir, configArg, flags) {
   }
 
   let selectedDocs;
+  let wizardMode = null;
 
   if (flags.skipPrompts || flags.force || flags.fix) {
     // Non-interactive — use profile defaults. `--fix` lands here too: its
@@ -602,6 +748,14 @@ export async function runInit(projectDir, configArg, flags) {
       }
     }
     console.log('');
+    // The strictness question, once, in plain words; an explicit --enforcement already answered it.
+    if (!flagMode) {
+      for (const line of WIZARD_QUESTION) console.log(`  ${line.startsWith('How') ? c.bold + line + c.reset : c.dim + line + c.reset}`);
+      let answer = null;
+      while (answer === null) answer = parseWizardAnswer(await askQuestion('    Keep strict? [Y/n]: '));
+      wizardMode = answer;
+      console.log('');
+    }
   }
 
   // ── Create selected doc files ──────────────────────────────────────────
@@ -620,34 +774,17 @@ export async function runInit(projectDir, configArg, flags) {
     ...alwaysCreate,
   ];
 
-  for (const mapping of fileMappings) {
-    const destPath = resolve(projectDir, mapping.dest);
-    const templatePath = resolve(TEMPLATES_DIR, mapping.template);
+  // spec 104 D7: a new document is written language-ready (marker under each
+  // registered heading, the language's first alias when it has a built-in set).
+  // An existing document is skipped below and never rewritten.
+  const labels = labelContext(config);
 
-    if (existsSync(destPath)) {
+  for (const mapping of fileMappings) {
+    const outcome = scaffoldTemplateFile(projectDir, mapping.template, mapping.dest, labels);
+    if (outcome === 'exists') {
       skipped.push(mapping.dest);
       console.log(`  ${c.yellow}⏭️${c.reset}  ${mapping.dest} ${c.dim}(already exists)${c.reset}`);
-      continue;
-    }
-
-    const destDir = dirname(destPath);
-    if (!existsSync(destDir)) {
-      mkdirSync(destDir, { recursive: true });
-    }
-
-    if (existsSync(templatePath)) {
-      const content = readFileSync(templatePath, 'utf-8');
-      const today = new Date().toISOString().split('T')[0];
-      let processed = content.replace(/YYYY-MM-DD/g, today);
-      // v0.28 (field report #11): every canonical doc must ship with a freshness
-      // marker so the Freshness validator is marker-based (consistent across docs,
-      // and satisfiable in a pre-commit review loop) rather than silently falling
-      // back to git mtime. Templates now all carry one; this is the belt-and-
-      // suspenders guarantee for any future template that forgets.
-      if (mapping.dest.startsWith('docs-canonical/') && !/docguard:last-reviewed/.test(processed)) {
-        processed = stampLastReviewed(processed, today);
-      }
-      writeFileSync(destPath, processed, 'utf-8');
+    } else if (outcome === 'created') {
       created.push(mapping.dest);
       console.log(`  ${c.green}✅${c.reset} Created: ${c.cyan}${mapping.dest}${c.reset}`);
     } else {
@@ -661,6 +798,8 @@ export async function runInit(projectDir, configArg, flags) {
     const defaultConfig = buildInitConfig({
       projectDir, config, profileName, profile, detectedType,
       canonical: selectedDocs.map(d => d.file), adoptedOrConfiguredRoles,
+      enforcement: enforcementToWrite({ flagMode, wizardMode }),
+      pointersOnly: Boolean(flags.pointersOnly || flags['pointers-only']),
     });
     writeFileSync(configPath, JSON.stringify(defaultConfig, null, 2) + '\n', 'utf-8');
     created.push('.docguard.json');
@@ -682,6 +821,21 @@ export async function runInit(projectDir, configArg, flags) {
   } else {
     skipped.push('.docguard.json');
     console.log(`  ${c.yellow}⏭️${c.reset}  .docguard.json ${c.dim}(already exists)${c.reset}`);
+  }
+
+  // An explicit `--enforcement` on a project that already has a configuration sets the key there.
+  const configWasNew = created.includes('.docguard.json');
+  let enforcementInFile = configWasNew ? enforcementToWrite({ flagMode, wizardMode }) : null;
+  if (!configWasNew) {
+    const existing = JSON.parse(readFileSync(configPath, 'utf-8'));
+    if (flagMode) {
+      existing.enforcement = flagMode;
+      writeFileSync(configPath, JSON.stringify(existing, null, 2) + '\n', 'utf-8');
+      console.log(`  ${c.green}✅${c.reset} .docguard.json: "enforcement": "${flagMode}"`);
+      enforcementInFile = flagMode;
+    } else {
+      enforcementInFile = typeof existing.enforcement === 'string' ? existing.enforcement : (existing.enforcement?.mode || null);
+    }
   }
 
   // ── Create .docguardignore ────────────────────────────────────────────
@@ -773,10 +927,16 @@ poetry.lock
     console.log(`  ${c.yellow}Skipped:${c.reset} ${skipped.length} files (already exist)`);
   }
 
+  // The mode this project runs under, and how to change it (specs/097 FR-017).
+  console.log('');
+  const modeNow = modeAfterInit(enforcementInFile);
+  for (const line of enforcementClosingLines(modeNow, { written: Boolean(enforcementInFile) })) console.log(`  ${c.dim}${line}${c.reset}`);
+  if (modeNow === 'strict' && configWasNew) for (const line of freshProjectLines()) console.log(`  ${c.dim}${line}${c.reset}`);
+
   // ── Hooks suggestion ──────────────────────────────────────────────────
   console.log(`\n  ${c.bold}💡 Automation:${c.reset}`);
-  console.log(`  ${c.dim}Auto-guard on commit:${c.reset}  ${c.cyan}docguard hooks --type pre-commit${c.reset}`);
-  console.log(`  ${c.dim}Auto-guard on push:${c.reset}   ${c.cyan}docguard hooks --type pre-push${c.reset}`);
+  console.log(`  ${c.dim}Auto-guard on commit:${c.reset}  ${c.cyan}docguard init --with hooks --type pre-commit${c.reset}`);
+  console.log(`  ${c.dim}Auto-guard on push:${c.reset}   ${c.cyan}docguard init --with hooks --type pre-push${c.reset}`);
 
   // ── Next Steps ─────────────────────────────────────────────────────────
   // A slash command is named only when its file exists for this project's
@@ -831,6 +991,13 @@ poetry.lock
   // v0.20: `docguard init --with agents,hooks,ci,badge,llms,publish` runs
   // the named scaffolders after init has finished. Each one runs in sequence
   // and uses the same flags object (so --force / --skip-prompts propagate).
+  // A project with no glossary gets the starter (FR-017); `--with glossary` already runs it below.
+  if (!(Array.isArray(flags.with) && flags.with.includes('glossary')) && !glossaryPath(projectDir, config).exists) {
+    console.log(`  ${c.bold}📖 Glossary${c.reset}`);
+    scaffoldGlossary(projectDir, config);
+    console.log('');
+  }
+  if (flags.baseline) captureInitBaseline(projectDir, flags);
   if (Array.isArray(flags.with) && flags.with.length > 0) {
     await runScaffolders(projectDir, config, flags, flags.with);
   }

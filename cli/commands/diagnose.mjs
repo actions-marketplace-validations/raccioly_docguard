@@ -1,3 +1,4 @@
+import { rootAgentDocs } from '../shared-agent-instructions.mjs';
 import { assertDefaultDocWrites } from '../shared-doc-roles.mjs';
 /**
  * Diagnose Command — The AI Orchestrator
@@ -338,6 +339,28 @@ function isEscalation(issue) {
  * derives `errors`/`warnings` from the same array, so the issue COUNT is
  * identical either way — only the metadata is richer.
  */
+// The documents `fix --doc <name>` can write, by file name.
+const FIX_DOC_NAMES = {
+  __proto__: null,
+  'ARCHITECTURE.md': 'architecture', 'DATA-MODEL.md': 'data-model', 'SECURITY.md': 'security',
+  'TEST-SPEC.md': 'test-spec', 'ENVIRONMENT.md': 'environment', 'API-REFERENCE.md': 'api-reference', 'GLOSSARY.md': 'glossary',
+};
+
+/**
+ * A fix command that ends in a bare `--doc` names the document the finding is about,
+ * read from its location or, failing that, from a `NAME.md` in its message. When the
+ * document is not one `fix --doc` writes, the command drops `--doc` and asks for the
+ * general fix instead of printing a command that cannot run.
+ */
+export function withDocName(command, finding, message) {
+  if (!command || !/ --doc$/.test(command)) return command || null;
+  const where = String(finding?.location || finding?.file || '').replace(/:\d+(:\d+)?$/, '');
+  const fromPath = where.split('/').pop();
+  const fromMessage = (String(message || '').match(/\b([A-Z][A-Z-]*\.md)\b/) || [])[1];
+  const name = FIX_DOC_NAMES[fromPath] || FIX_DOC_NAMES[fromMessage];
+  return name ? `${command} ${name}` : command.replace(/ --doc$/, '');
+}
+
 function collectIssues(guardData) {
   const issues = [];
   for (const v of guardData.validators) {
@@ -366,8 +389,8 @@ function collectIssues(guardData) {
         suggestionText: finding?.suggestion?.text || null,
         action: mechanical ? 'Remove stale endpoint from API-REFERENCE.md' : fixInfo.action,
         // Mechanical fixes point at the deterministic CLI applier, not an LLM.
-        command: mechanical ? 'docguard fix --write' : (fixInfo.command || null),
-        llmCommand: mechanical ? null : (fixInfo.llmCommand || null),
+        command: mechanical ? 'docguard fix --write' : withDocName(fixInfo.command, finding, message),
+        llmCommand: mechanical ? null : withDocName(fixInfo.llmCommand, finding, message),
         mechanical,
         docTarget: mechanical ? null : docTarget,
         autoFixable: fixInfo.autoFixable || false,
@@ -409,7 +432,7 @@ function outputJSON(guardData, scoreData, issues, assessment) {
     checkCoverage: guardData.checkCoverage,
     issueCount: issues.length,
     // The split an automated consumer must respect before it edits anything.
-    // `unclassified` is a legacy string-only validator, not a licence to fix.
+    // `unclassified` is a legacy string-only validator, not a license to fix.
     dispositionCounts: {
       act: issues.filter(i => i.disposition === 'act').length,
       escalate: issues.filter(isEscalation).length,
@@ -469,7 +492,7 @@ function outputText(projectDir, guardData, scoreData, issues, flags, agentMode =
     const parts = [];
     if (actCount > 0) parts.push(`${c.cyan}${actCount} to fix${c.reset}${c.dim}`);
     if (escalateCount > 0) parts.push(`${c.yellow}${escalateCount} to review${c.reset}${c.dim}`);
-    console.log(`  ${c.dim}${parts.join(' · ')}${c.reset}${c.dim} (fix = DocGuard names the correction; review = the judgement is yours)${c.reset}\n`);
+    console.log(`  ${c.dim}${parts.join(' · ')}${c.reset}${c.dim} (fix = DocGuard names the correction; review = the judgment is yours)${c.reset}\n`);
   }
 
   // Group by severity
@@ -478,14 +501,14 @@ function outputText(projectDir, guardData, scoreData, issues, flags, agentMode =
 
   // Per-issue annotations, same vocabulary as `guard`: `low confidence` means
   // the detector may have misread its input; `review` means it read the input
-  // correctly and the judgement is the reader's.
+  // correctly and the judgment is the reader's.
   const annotate = (i) => {
     const conf = i.confidence === 'low' ? ` ${c.dim}(low confidence — possible false positive)${c.reset}` : '';
     const disp = isEscalation(i) && i.confidence !== 'low' ? ` ${c.dim}(review — signal, not a verdict)${c.reset}` : '';
     return `${conf}${disp}`;
   };
   // An escalation has no fix. Printing "Fix: <cmd>" beside one invites exactly
-  // the edit-until-it-disappears behaviour the disposition channel rules out.
+  // the edit-until-it-disappears behavior the disposition channel rules out.
   const fixLine = (i) => {
     if (isEscalation(i)) return `    ${c.dim}Decide: ${i.suggestionText || 'read the code and the document, then state which side is wrong.'}${c.reset}`;
     const cmd = agentMode === 'llm' && i.llmCommand ? i.llmCommand : i.command;
@@ -585,7 +608,7 @@ function outputPrompt(projectDir, guardData, scoreData, issues, flags, agentMode
 
   if (toReview.length > 0) {
     lines.push('');
-    lines.push('SIGNALS TO REVIEW — DocGuard observed these; the judgement is YOURS:');
+    lines.push('SIGNALS TO REVIEW — DocGuard observed these; the judgment is YOURS:');
     lines.push('Do NOT edit a document to make one of these disappear. Read the code and the');
     lines.push('document, decide which side is wrong, and say so. If neither is wrong, say that.');
     for (let i = 0; i < toReview.length; i++) {
@@ -675,9 +698,9 @@ function outputDebatePrompt(projectDir, guardData, scoreData, issues, agentMode 
 
   // Issue context. `[fix]` / `[review]` is the disposition channel: `fix`
   // means DocGuard asserts a defect and names the correction; `review` means
-  // it observed a signal and the judgement belongs to the reader. Orthogonal
+  // it observed a signal and the judgment belongs to the reader. Orthogonal
   // to severity — a blocking error can still be a `review`.
-  lines.push('CONTEXT — Current Issues ([fix] = DocGuard names the correction; [review] = the judgement is yours):');
+  lines.push('CONTEXT — Current Issues ([fix] = DocGuard names the correction; [review] = the judgment is yours):');
   for (let i = 0; i < issues.length; i++) {
     const tag = isEscalation(issues[i]) ? 'review' : 'fix';
     lines.push(`  ${i + 1}. [${issues[i].severity.toUpperCase()}] [${tag}] [${issues[i].validator}] ${issues[i].message}${promptCaveat(issues[i])}`);
@@ -755,7 +778,8 @@ function detectAgentTier(projectDir) {
   }
 
   // Check AGENTS.md for known agent names
-  const agentFiles = ['AGENTS.md', 'CLAUDE.md', '.github/copilot-instructions.md'];
+  // docguard.agent-instruction-role#FR-002: the role's root-level documents.
+  const agentFiles = rootAgentDocs(projectDir);
   for (const file of agentFiles) {
     const agentPath = resolve(projectDir, file);
     if (existsSync(agentPath)) {

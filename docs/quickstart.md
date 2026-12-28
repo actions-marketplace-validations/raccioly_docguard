@@ -5,7 +5,7 @@ nav_order: 2
 
 # DocGuard — Quick Start
 
-Get AI-enforced documentation in under 5 minutes.
+Set up DocGuard in under 5 minutes. Your agent then keeps your docs correct.
 
 ## For New Projects
 
@@ -16,7 +16,7 @@ cd your-project
 npx docguard-cli init --profile starter
 ```
 
-Creates only ARCHITECTURE.md + CHANGELOG — the bare minimum.
+Creates only ARCHITECTURE.md and CHANGELOG. This is the minimum.
 
 ### Option B: Full CDD (team projects)
 
@@ -25,11 +25,11 @@ cd your-project
 npx docguard-cli init
 ```
 
-Creates all 6 canonical docs (including REQUIREMENTS.md) + tracking files + AI slash commands.
+Creates the 5 required canonical docs plus REQUIREMENTS.md, the tracking files and the agent slash commands.
 
 ### Option C: Spec-Driven Development (spec-kit projects)
 
-If you're using [GitHub Spec Kit](https://github.com/github/spec-kit):
+If you use [GitHub Spec Kit](https://github.com/github/spec-kit):
 
 ```bash
 # 1. Initialize Spec Kit for your agent
@@ -50,19 +50,28 @@ cd your-project
 npx docguard-cli generate
 ```
 
-Scans your codebase and generates pre-filled documentation, including REQUIREMENTS.md with spec-kit-aligned FR/SC IDs.
+Scans your code and writes pre-filled docs. These include REQUIREMENTS.md, with FR/SC IDs that match Spec Kit.
+
+### Day 1 on an existing repository
+
+```bash
+cd your-project
+npx docguard-cli init --write --baseline --yes
+```
+
+`--write` saves the docs the scan found. `--baseline` then records the findings that exist today, so `guard` reports only new ones. `--yes` (or `-y`) skips every prompt, which suits scripts and CI. DocGuard does not write the baseline when a check could not run, because some findings were withheld. Run `npx docguard-cli guard --update-baseline` after you fix the cause.
 
 ## Fill the Docs (AI Does It)
 
-After init creates skeleton templates, run **one command**:
+After `init` creates the skeleton templates, run **one command**:
 
 ```bash
 npx docguard-cli diagnose
 ```
 
-This outputs a complete AI remediation plan. If you're using Claude Code, Cursor, Copilot, or Antigravity, the AI reads the output and writes every doc automatically.
+This prints a complete fix plan for your agent. If you use Claude Code, Cursor, Copilot, or Antigravity, the agent reads the plan and writes every doc.
 
-**That's it.** The AI loop:
+**That's all.** The loop works like this:
 
 ```
 diagnose  →  AI reads prompts  →  AI fixes docs  →  guard verifies
@@ -73,7 +82,7 @@ diagnose  →  AI reads prompts  →  AI fixes docs  →  guard verifies
 ## Verify
 
 ```bash
-npx docguard-cli guard        # Pass/fail check (34 validators)
+npx docguard-cli guard        # Pass/fail check (38 validators)
 npx docguard-cli score        # 0-100 maturity score
 ```
 
@@ -81,7 +90,7 @@ npx docguard-cli score        # 0-100 maturity score
 
 ```bash
 # Git hooks (auto-check on commit/push)
-npx docguard-cli hooks
+npx docguard-cli init --with hooks
 
 # CI/CD pipelines
 npx docguard-cli ci --threshold 70
@@ -90,10 +99,18 @@ npx docguard-cli ci --threshold 70
 npx docguard-cli watch --auto-fix
 ```
 
+## Exit codes
+
+`guard` exits 0 when it passes and 1 on errors. It exits 2 when there are only warnings (`--warnings-exit-zero` makes that 0, and `--fail-on-warning` makes it 1). It exits 3 on errors in a project with no `.docguard.json`, and 4 when strict enforcement finds a check that applies but examined nothing. `ci` exits 0, 1 or 2. Repeat `diagnose` and `guard` until `guard` exits 0.
+
+## State files
+
+DocGuard keeps committed state files (the baseline, the spec registry and others). New projects get them at the repository root, such as `.docguard.baseline.json`. `npx docguard-cli upgrade --consolidate-state --write` moves them into `.docguard/`. See [State files](./configuration.md#state-files).
+
 ## What's Next?
 
-- [Commands Reference](./commands.md) — All 13 commands
-- [Configuration](./configuration.md) — `.docguard.json` options
-- [Profiles](./profiles.md) — Starter vs Standard vs Enterprise
-- [AI Integration](./ai-integration.md) — How AI agents use DocGuard
+- [Commands Reference](./commands.md) — All 29 commands
+- [Configuration](./configuration.md) — `.docguard.json` options and the [State files](./configuration.md#state-files) DocGuard writes
+- [Profiles](./profiles.md) — Starter, Standard, CLI, Library, Enterprise and Enterprise AI
+- [AI Integration](./ai-integration.md) — How agents use DocGuard
 - [FAQ](./faq.md) — Common questions

@@ -4,20 +4,20 @@ description: Run DocGuard guard validation against Canonical-Driven Development 
   Parses output, triages severity, suggests targeted fixes, and optionally chains to
   docguard-fix for automated remediation. Use as a quality gate before commits or after
   implementation phases.
-compatibility: Requires DocGuard CLI installed (npm i -g docguard-cli, or npx --yes docguard-cli@0.45.1)
+compatibility: Requires DocGuard CLI installed (npm i -g docguard-cli, or npx --yes docguard-cli@0.55.0)
 metadata:
   author: docguard
-  version: 0.45.1
+  version: 0.55.0
   source: extensions/spec-kit-docguard/skills/docguard-guard
 ---
-<!-- docguard:version: 0.45.1 -->
+<!-- docguard:version: 0.55.0 -->
 
 # DocGuard Guard Skill
 
 ## Running DocGuard
 
 Run `docguard` from PATH when it is installed. Otherwise run
-`npx --yes docguard-cli@0.45.1`, the release these instructions ship with, in its
+`npx --yes docguard-cli@0.55.0`, the release these instructions ship with, in its
 place. Every `docguard …` command below means one of the two.
 
 ## User Input
@@ -34,7 +34,7 @@ Execute DocGuard's full guard validator suite against the current project, parse
 
 ### Triage on `disposition` first, severity second
 
-Every finding answers three independent questions. Reading only `severity` conflates them and leads to auto-fixing judgement calls.
+Every finding answers three independent questions. Reading only `severity` conflates them and leads to auto-fixing judgment calls.
 
 | Field | Question | Values |
 |-------|----------|--------|
@@ -45,7 +45,7 @@ Every finding answers three independent questions. Reading only `severity` confl
 | `parserTier` | Which analyzer produced it? | `js-ast`, `py-ast`, `regex-fallback`, `fallback-language`, `mixed`, `not-applicable` |
 
 - **`act`** — DocGuard asserts a defect and names the correction. Safe to apply, including through the `docguard-fix` skill.
-- **`escalate`** — DocGuard observed a signal; the judgement belongs to the reader. **Never auto-fix these.** Read the source, decide which side is wrong, and say so. FRS002 is the canonical example: the commit count is exact and the finding is `confidence: high`, yet it establishes only that a review is DUE, never that the document is stale.
+- **`escalate`** — DocGuard observed a signal; the judgment belongs to the reader. **Never auto-fix these.** Read the source, decide which side is wrong, and say so. FRS002 is the canonical example: the commit count is exact and the finding is `confidence: high`, yet it establishes only that a review is DUE, never that the document is stale.
 
 These axes vary independently. A blocking `error` can be an `escalate`; a `high`-confidence finding can still need a human.
 
@@ -78,6 +78,29 @@ If in a DocGuard development environment (cli/docguard.mjs exists), use:
 ```bash
 node cli/docguard.mjs guard --format json
 ```
+
+Read `exitCode` and `outcome` in the JSON. They follow the process exit code:
+
+| Code | Meaning | What to do |
+|------|---------|------------|
+| 0 | Pass | Report the result |
+| 1 | Errors (or warnings with `--fail-on-warning`) | Fix the `act` findings |
+| 2 | Warnings only | Fix or review them; the run does not fail |
+| 3 | Not initialized: no `.docguard.json` | Tell the user to run `docguard init --yes` |
+| 4 | A check that applies examined nothing (strict), or a check could not decide with `--fail-on-inconclusive` | Read the **Adopt** block |
+
+**Exit 4 under the strict default.** A project with no `enforcement` key runs
+under strict. The text output has an **Adopt** block that names each validator,
+the cause and the fix (in JSON: `blockedBy` and each validator's
+`applicability.reason`). Apply the fix, for example add the document the check
+needs, and run guard again. Do not write `"enforcement": "standard"` to clear
+the exit. That is the project's decision, not a way to finish the task.
+
+Useful flags: `--changed-only` (only what the working tree touched),
+`--warnings-exit-zero` (exit 0 instead of 2), `--fail-on-warning` (exit 1 on
+warnings), `--fail-on-inconclusive`, `--update-baseline` (freeze the current
+findings to adopt on an existing repository; only when the user asks),
+`--no-baseline` and `--compact`. `docguard guard --help` lists them all.
 
 ### Step 2: Parse Validator Results
 
@@ -155,7 +178,7 @@ Output a structured markdown report:
 
 ### Findings to review (`disposition: escalate`)
 
-These need a human judgement; do NOT apply a fix to them.
+These need a human judgment; do NOT apply a fix to them.
 
 1. [Validator]: [What DocGuard observed] → **Decide**: [what the reader must determine, and from which source]
 
@@ -180,7 +203,7 @@ Based on the triage results:
 
 - **If all PASS**: "All configured validators passed. [C] of [V] validators were able to check; report declared evidence coverage and any remaining heuristic claims. Uncaptured prose is still unverified."
 - **If only `act` warnings**: "Non-blocking warnings found, all of them things DocGuard can name a correction for. Safe to commit; the `docguard-fix` skill can remediate them."
-- **If any `escalate` findings**: "[M] finding(s) need a human judgement — DocGuard observed a signal, it did not establish a defect. Review these against the source before changing anything; the `docguard-fix` skill will NOT resolve them."
+- **If any `escalate` findings**: "[M] finding(s) need a human judgment — DocGuard observed a signal, it did not establish a defect. Review these against the source before changing anything; the `docguard-fix` skill will NOT resolve them."
 - **If HIGH or CRITICAL failures**: "Blocking issues found. Fix these before committing. Suggest running the `docguard-fix` skill with `--doc [most impactful doc]` next — for the `act` findings only."
 
 Present the user with options:
@@ -214,7 +237,7 @@ rewrite approved intent from current code automatically.
 DocGuard is a spec-kit extension. When this project has a `.specify/` directory:
 - Read `.specify/memory/constitution.md` for project principles that constrain documentation
 - Include Spec-Kit validator results in the triage
-- Cross-reference spec quality issues with `specs/*/spec.md` file paths
+- Cross-reference spec quality issues with the spec file paths the findings name (`specs/*/spec.md`, or the folders `specKit.specRoots` lists)
 - When specification issues found → suggest `/speckit.specify` or `/speckit.clarify`
 - When architecture gaps found → suggest `/speckit.plan`
 - When cross-artifact inconsistencies exceed 3 → suggest `/speckit.analyze`

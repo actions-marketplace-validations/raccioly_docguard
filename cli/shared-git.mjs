@@ -11,9 +11,72 @@
  * @implements docguard.adoption-workflow-integrity#FR-004
  */
 
+import { CODE_EXTENSIONS } from './shared-languages.mjs';
+import { cachedInRun, currentRunContext } from './run-context.mjs';
 import { execFileSync, execSync, spawnSync } from 'node:child_process';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { recordGap } from './observations.mjs';
+
+// Resource exhaustion on a loaded machine; one retry absorbs it
+// (docguard.verdict-contract#FR-009). Every other failure is not retried.
+const TRANSIENT_SPAWN = new Set(['EAGAIN', 'EMFILE', 'ENFILE', 'ETIMEDOUT']);
+
+function failureCause(r) {
+  if (r.error) return r.error.code || r.error.message || 'spawn failed';
+  if (r.signal) return `killed by ${r.signal}`;
+  const first = String(r.stderr || '').split('\n').find(l => l.trim());
+  return `exit ${r.status}${first ? `: ${first.trim()}` : ''}`;
+}
+
+/**
+ * Record that a git call failed while git is otherwise readable. A missing or
+ * unreadable git is reported once per validator as missing-prerequisite
+ * (docguard.unreadable-git-metadata#FR-001), so it is not a gap per call.
+ * @implements docguard.verdict-contract#FR-004
+ */
+function noteGitFailure(dir, operation, r, scope) {
+  if (gitMetadataStatus(dir).status !== 'ok') return;
+  recordGap({ operation, cause: failureCause(r), scope: scope || { count: 1 } });
+}
+
+/**
+ * spawnSync for git with the verdict contract's failure handling: one retry
+ * on a transient spawn error, then a recorded gap on a spawn error, a signal,
+ * or an exit status outside `answers` (the codes git documents as answers for
+ * this subcommand; `null` means only spawn-level failures count).
+ * @implements docguard.verdict-contract#FR-004
+ * @implements docguard.verdict-contract#FR-009
+ */
+export function runGit(dir, args, options = {}) {
+  const { spawn = spawnSync, operation = `git ${args[0]}`, answers = null, scope, ...spawnOptions } = options;
+  const opts = { cwd: dir, encoding: 'utf-8', ...spawnOptions };
+  let r = spawn('git', args, opts);
+  if (r.error && TRANSIENT_SPAWN.has(r.error.code)) r = spawn('git', args, opts);
+  if (r.error || r.signal || (answers && !answers.includes(r.status))) noteGitFailure(dir, operation, r, scope);
+  return r;
+}
+
+/** execFileSync for git with one retry on a transient spawn error. */
+function execGit(dir, args, options) {
+  try {
+    return execFileSync('git', args, { cwd: dir, ...options });
+  } catch (err) {
+    if (!TRANSIENT_SPAWN.has(err?.code)) throw err;
+    return execFileSync('git', args, { cwd: dir, ...options });
+  }
+}
+
+/**
+ * In a helper's catch: a spawn error or signal is a gap; an exit status is a
+ * gap only when the helper's subcommand documents its answers (`answers`).
+ */
+function noteExecFailure(dir, operation, err, { answers = null, scope } = {}) {
+  const spawnLevel = typeof err?.code === 'string' || Boolean(err?.signal);
+  if (spawnLevel || (answers && !answers.includes(err?.status))) {
+    noteGitFailure(dir, operation, { error: typeof err?.code === 'string' ? err : null, signal: err?.signal, status: err?.status, stderr: err?.stderr }, scope);
+  }
+}
 
 /**
  * Three git states (docguard.unreadable-git-metadata#FR-001):
@@ -30,24 +93,26 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:pat
  * @returns {{ status: 'ok'|'absent'|'unreadable', reason: string|null }}
  */
 export function gitMetadataStatus(dir) {
-  try {
-    execFileSync('git', ['rev-parse', '--is-inside-work-tree'], {
-      cwd: dir, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    return { status: 'ok', reason: null };
-  } catch (err) {
-    if (err?.code === 'ENOENT') return { status: 'unreadable', reason: 'git is not installed' };
-    let cur = resolve(dir);
-    for (;;) {
-      if (existsSync(resolve(cur, '.git'))) {
-        const first = String(err?.stderr || err?.message || '').split('\n').find(l => l.trim()) || 'git failed';
-        return { status: 'unreadable', reason: first.trim() };
+  return cachedInRun('git', `gitMetadataStatus:${resolve(dir)}`, () => {
+    try {
+      execFileSync('git', ['rev-parse', '--is-inside-work-tree'], {
+        cwd: dir, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      return { status: 'ok', reason: null };
+    } catch (err) {
+      if (err?.code === 'ENOENT') return { status: 'unreadable', reason: 'git is not installed' };
+      let cur = resolve(dir);
+      for (;;) {
+        if (existsSync(resolve(cur, '.git'))) {
+          const first = String(err?.stderr || err?.message || '').split('\n').find(l => l.trim()) || 'git failed';
+          return { status: 'unreadable', reason: first.trim() };
+        }
+        const parent = dirname(cur);
+        if (parent === cur) return { status: 'absent', reason: null };
+        cur = parent;
       }
-      const parent = dirname(cur);
-      if (parent === cur) return { status: 'absent', reason: null };
-      cur = parent;
     }
-  }
+  }, dir);
 }
 
 /** The applicability a history-based validator reports when git is unreadable. */
@@ -60,17 +125,32 @@ export function unreadableGitApplicability(state) {
 }
 
 /**
- * True if the directory is inside a git work tree. Cached per-call.
+ * Whether `dir` is a shallow clone, such as the one `actions/checkout` makes by default (one commit). A
+ * shallow checkout cannot show the history the history checks read. When git is unavailable or the command
+ * fails the answer is false: today's behavior, and the failure is recorded as a gap by runGit.
+ * @implements docguard.strict-by-default#FR-007
+ */
+export function isShallowRepository(dir) {
+  return cachedInRun('git', `isShallowRepository:${resolve(dir)}`, () => {
+    const r = runGit(dir, ['rev-parse', '--is-shallow-repository'], { operation: 'git rev-parse --is-shallow-repository', stdio: ['ignore', 'pipe', 'ignore'] });
+    return r.status === 0 && !r.error && String(r.stdout).trim() === 'true';
+  }, dir);
+}
+
+/**
+ * True if the directory is inside a git work tree. Cached per-run.
  */
 export function isGitRepo(dir) {
-  try {
-    execSync('git rev-parse --is-inside-work-tree', {
-      cwd: dir, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    return true;
-  } catch {
-    return false;
-  }
+  return cachedInRun('git', `isGitRepo:${resolve(dir)}`, () => {
+    try {
+      execSync('git rev-parse --is-inside-work-tree', {
+        cwd: dir, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }, dir);
 }
 
 /**
@@ -83,13 +163,13 @@ export function isGitRepo(dir) {
  */
 export function getLastCommitDate(dir, filePath) {
   try {
-    const result = execFileSync(
-      'git',
+    const result = execGit(dir,
       ['log', '--follow', '-1', '--format=%aI', '--', filePath],
-      { cwd: dir, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }
+      { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }
     ).trim();
     return result ? new Date(result) : null;
-  } catch {
+  } catch (err) {
+    noteExecFailure(dir, 'git log (last commit date)', err);
     return null;
   }
 }
@@ -103,10 +183,9 @@ export function getLastCommitDate(dir, filePath) {
  */
 export function getFileHistory(dir, filePath, limit = 100) {
   try {
-    const raw = execFileSync(
-      'git',
+    const raw = execGit(dir,
       ['log', '--follow', `-${limit}`, '--format=%H%x00%aI%x00%s', '--', filePath],
-      { cwd: dir, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }
+      { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }
     ).trim();
     if (!raw) return [];
     // Fields are NUL-delimited (the %x00 in the format above) precisely so
@@ -117,7 +196,8 @@ export function getFileHistory(dir, filePath, limit = 100) {
       const [hash, isoDate, subject] = line.split('\x00');
       return { hash, isoDate, subject: subject || '' };
     });
-  } catch {
+  } catch (err) {
+    noteExecFailure(dir, 'git log (file history)', err);
     return [];
   }
 }
@@ -131,23 +211,23 @@ export function getFileHistory(dir, filePath, limit = 100) {
  */
 export function getRenameHistory(dir, filePath) {
   try {
-    const raw = execFileSync(
-      'git',
-      ['log', '--follow', '--name-only', '--format=', '--', filePath],
-      { cwd: dir, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }
-    ).trim();
+    const raw = execGit(dir,
+      ['log', '--follow', '-z', '--name-only', '--format=', '--', filePath],
+      { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }
+    );
     if (!raw) return [filePath];
     const seen = new Set();
     const paths = [];
-    for (const line of raw.split('\n')) {
-      const p = line.trim();
+    for (const token of raw.split('\0')) {
+      const p = token.trim();
       if (p && !seen.has(p)) {
         seen.add(p);
         paths.push(p);
       }
     }
     return paths.length > 0 ? paths : [filePath];
-  } catch {
+  } catch (err) {
+    noteExecFailure(dir, 'git log (rename history)', err);
     return [filePath];
   }
 }
@@ -163,11 +243,12 @@ export function getRenameHistory(dir, filePath) {
 export function countCommitsSince(dir, date, pathPatterns = ['*.js', '*.mjs', '*.ts', '*.tsx', '*.py', '*.java', '*.go', '*.rs', '*.kt', '*.rb']) {
   try {
     const args = ['log', `--since=${date.toISOString()}`, '--oneline', '--diff-filter=M', '--'].concat(pathPatterns);
-    const result = execFileSync('git', args, {
-      cwd: dir, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
+    const result = execGit(dir, args, {
+      encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'],
     });
     return (result.match(/\n/g) || []).length;
-  } catch {
+  } catch (err) {
+    noteExecFailure(dir, 'git log (commit count)', err);
     return 0;
   }
 }
@@ -181,15 +262,86 @@ export function countCommitsSince(dir, date, pathPatterns = ['*.js', '*.mjs', '*
  */
 export function changedFilesSince(dir, ref = 'HEAD~1') {
   try {
-    const raw = execFileSync(
-      'git',
-      ['diff', '--name-only', '--diff-filter=ACMR', ref, 'HEAD'],
-      { cwd: dir, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }
-    ).trim();
+    const raw = execGit(dir,
+      ['diff', '-z', '--name-only', '--diff-filter=ACMR', ref, 'HEAD'],
+      { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }
+    );
     if (!raw) return [];
-    return raw.split('\n').filter(Boolean);
-  } catch {
+    return raw.split('\0').filter(Boolean);
+  } catch (err) {
+    noteExecFailure(dir, 'git diff --name-only', err);
     return [];
+  }
+}
+
+/**
+ * Staged and unstaged working-tree changes (added, copied, modified, renamed, untracked)
+ * as POSIX paths relative to `dir`. Used by `--changed-only` when no explicit `--since`
+ * ref is passed so pre-commit hooks inspect the changes about to be committed.
+ */
+export function workingTreeChangedFiles(dir) {
+  try {
+    const raw = execGit(dir,
+      ['status', '--porcelain', '-z', '--untracked-files=all'],
+      { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'] }
+    );
+    if (!raw) return [];
+    const tokens = raw.split('\0');
+    const paths = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const entry = tokens[i];
+      if (!entry) continue;
+      const xy = entry.slice(0, 2);
+      const p = entry.slice(3);
+      if (xy.includes('R') || xy.includes('C')) i++; // skip old path token
+      if (xy.includes('D') && !xy.includes('A') && !xy.includes('M') && !xy.includes('?')) continue;
+      if (p) paths.push(p);
+    }
+    return paths;
+  } catch (err) {
+    noteExecFailure(dir, 'git status --porcelain', err);
+    return [];
+  }
+}
+
+/**
+ * Does any tracked file differ from HEAD, staged or not? This is the state of
+ * a repository inside a pre-commit hook. An untracked file alone does not
+ * count: a build artifact in CI is not a commit in progress. False without a
+ * HEAD to compare with.
+ * @implements docguard.pending-change-and-backup-fixes#FR-004
+ */
+export function hasPendingTrackedChanges(dir) {
+  const r = runGit(dir, ['diff', '--no-ext-diff', '--name-only', '-z', 'HEAD'], { maxBuffer: 64 * 1024 * 1024 });
+  return r.status === 0 && r.stdout.length > 0;
+}
+
+/**
+ * A changed file's content on disk, or null when it is not a readable regular
+ * file. `path` is relative to the repository root, as `git diff` prints it, so
+ * it resolves from there and not from a project in a subdirectory.
+ */
+export function workingTreeContent(dir, path) {
+  try {
+    const top = runGit(dir, ['rev-parse', '--show-toplevel']);
+    if (top.status !== 0) return null;
+    const full = resolve(top.stdout.trim(), path);
+    return lstatSync(full).isFile() ? readFileSync(full, 'utf-8') : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The bytes HEAD holds for the file at `filePath`, or null when HEAD has no
+ * such path or the file is outside a usable repository.
+ */
+export function committedBytes(filePath) {
+  try {
+    return execGit(dirname(filePath), ['show', `HEAD:./${basename(filePath)}`],
+      { stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024 });
+  } catch {
+    return null;
   }
 }
 
@@ -203,14 +355,21 @@ export function changedFilesSince(dir, ref = 'HEAD~1') {
  * @returns {string[]|null}
  */
 export function listTrackedFiles(dir) {
-  const run = args => execFileSync('git', args, {
-    cwd: dir, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024,
+  const ctx = currentRunContext(dir);
+  const cacheKey = `listTrackedFiles:${resolve(dir)}`;
+  if (ctx && ctx.git.has(cacheKey)) return ctx.git.get(cacheKey);
+  const run = args => execGit(dir, args, {
+    encoding: 'utf-8', stdio: ['pipe', 'pipe', 'pipe'], maxBuffer: 64 * 1024 * 1024,
   }).split('\0').filter(Boolean);
   try {
     const deleted = new Set(run(['ls-files', '-z', '--deleted']));
     const files = run(['ls-files', '-z', '--cached']);
-    return [...new Set(files)].filter(f => !deleted.has(f)).sort();
-  } catch {
+    const result = Object.freeze([...new Set(files)].filter(f => !deleted.has(f)).sort());
+    if (ctx) ctx.git.set(cacheKey, result);
+    return result;
+  } catch (err) {
+    // ls-files answers only with 0; anything else is a failure to observe.
+    noteExecFailure(dir, 'git ls-files', err, { answers: [0] });
     return null;
   }
 }
@@ -226,8 +385,11 @@ export function listTrackedFiles(dir) {
  * @returns {{ ignored: Set<string>, unknown: Set<string> }|null}
  */
 export function gitIgnoredPaths(dir, paths) {
-  const check = list => spawnSync('git', ['check-ignore', '--no-index', '-z', '--stdin'], {
-    cwd: dir, input: `${list.join('\0')}\0`, encoding: 'utf-8', maxBuffer: 16 * 1024 * 1024,
+  // Exit statuses other than 0 and 1 fall back to one path at a time below,
+  // so only a spawn-level failure (the null answer) is a gap here.
+  const check = list => runGit(dir, ['check-ignore', '--no-index', '-z', '--stdin'], {
+    operation: 'git check-ignore', scope: { count: list.length },
+    input: `${list.join('\0')}\0`, maxBuffer: 16 * 1024 * 1024,
   });
   const out = { ignored: new Set(), unknown: new Set() };
   if (paths.length === 0) return out;
@@ -263,13 +425,35 @@ export function getDiffText(dir, ref = 'HEAD~1', pathspec = null) {
   try {
     const args = ['diff', '--no-color', '--no-ext-diff', ref, 'HEAD'];
     if (pathspec && pathspec.length) args.push('--', ...pathspec);
-    const raw = execFileSync('git', args, {
-      cwd: dir, encoding: 'utf-8',
+    const raw = execGit(dir, args, {
+      encoding: 'utf-8',
       stdio: ['pipe', 'pipe', 'ignore'],
       maxBuffer: 1024 * 1024 * 5,
     });
     return raw || '';
-  } catch {
+  } catch (err) {
+    noteExecFailure(dir, 'git diff', err);
+    return '';
+  }
+}
+
+/**
+ * Working-tree diff (staged + unstaged against HEAD). Returns '' if HEAD does
+ * not exist yet or git diff fails.
+ */
+export function getWorkingTreeDiffText(dir, pathspec = null) {
+  try {
+    // Fixed prefixes: diff.noprefix and diff.mnemonicPrefix would change the paths the diff parser reads.
+    const args = ['diff', '--no-color', '--no-ext-diff', '--src-prefix=a/', '--dst-prefix=b/', 'HEAD'];
+    if (pathspec && pathspec.length) args.push('--', ...pathspec);
+    const raw = execGit(dir, args, {
+      encoding: 'utf-8',
+      stdio: ['pipe', 'pipe', 'ignore'],
+      maxBuffer: 1024 * 1024 * 5,
+    });
+    return raw || '';
+  } catch (err) {
+    noteExecFailure(dir, 'git diff HEAD', err);
     return '';
   }
 }
@@ -443,22 +627,22 @@ export function readPatchBatches(dir, ref, files, visit, options = {}) {
  */
 export function fileContentAtRev(dir, rev, filePath) {
   try {
-    const raw = execFileSync(
-      'git',
+    const raw = execGit(dir,
       ['show', `${rev}:${filePath}`],
-      { cwd: dir, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'ignore'], maxBuffer: 1024 * 1024 * 10 }
+      { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'ignore'], maxBuffer: 1024 * 1024 * 10 }
     );
     return raw;
-  } catch {
+  } catch (err) {
+    // A path absent at that revision exits 128: an answer, not a gap.
+    noteExecFailure(dir, 'git show', err);
     return null;
   }
 }
 
-// Default source globs for symbol-existence grep (any-language).
-export const CODE_GLOBS = [
-  '*.ts', '*.tsx', '*.js', '*.jsx', '*.mjs', '*.cjs', '*.py', '*.go', '*.rs',
-  '*.java', '*.kt', '*.rb', '*.php', '*.cs', '*.swift', '*.scala', '*.dart', '*.c', '*.cpp', '*.h',
-];
+// Default source globs for symbol-existence grep (any-language): every code extension the one language registry
+// lists, so a symbol defined in a `.hpp`, `.mm` or `.kts` file is found.
+// @implements docguard.field-report-740-741#FR-008
+export const CODE_GLOBS = Object.freeze([...CODE_EXTENSIONS].sort().map(ext => `*${ext}`));
 
 /**
  * True if `symbol` appears as a whole word in the source tree AS OF `rev`.
@@ -467,20 +651,29 @@ export const CODE_GLOBS = [
  * outdated-reference method specifies (arXiv 2212.01479). Restricted to code
  * globs so a symbol still named in prose/docs doesn't count as "present".
  *
- * Returns false when absent, the rev is unknown, or git is unavailable — the
- * caller pairs two calls (doc's last-update rev vs HEAD) to detect present→gone.
+ * Tri-state (docguard.verdict-contract#FR-006): true on exit 0 (a match),
+ * false on exit 1 (no match) or 128 (a revision this clone does not have, as
+ * in a shallow checkout: nothing to compare, as before), and null when git
+ * failed to answer, which is recorded as a gap. The caller pairs two calls
+ * (doc's last-update rev vs HEAD) to detect present→gone, and must not read
+ * null as absent.
+ * `accept` (optional, `(path) => boolean`) narrows a match to the files the caller counts.
+ * @returns {boolean|null}
  */
-export function symbolExistsAtRev(dir, symbol, rev, pathspecs = CODE_GLOBS) {
-  try {
-    execFileSync(
-      'git',
-      ['grep', '-q', '-w', '-F', '-e', symbol, rev, '--', ...pathspecs],
-      { cwd: dir, stdio: ['pipe', 'ignore', 'ignore'] }
-    );
-    return true; // exit 0 → at least one match
-  } catch {
-    return false; // exit 1 → no match (or bad rev / no git)
-  }
+export function symbolExistsAtRev(dir, symbol, rev, pathspecs = CODE_GLOBS, accept = null) {
+  // Without a path filter only the answer matters (`-q`). With one, the files that match are listed and the
+  // symbol counts as present when at least one of them is accepted: a copy of the project (a fixture, a
+  // template) must not stand in for the code the document names (specs/100-file-kinds D2).
+  const r = runGit(dir, ['grep', accept ? '-lz' : '-q', '-w', '-F', '-e', symbol, rev, '--', ...pathspecs], {
+    operation: 'git grep', answers: [0, 1, 128], stdio: ['pipe', accept ? 'pipe' : 'ignore', 'pipe'],
+  });
+  if (r.error || r.signal) return null;
+  if (r.status === 1 || r.status === 128) return false;
+  if (r.status !== 0) return null;
+  if (!accept) return true;
+  const prefix = `${rev}:`;
+  return String(r.stdout || '').split('\0').filter(Boolean)
+    .some(line => accept((line.startsWith(prefix) ? line.slice(prefix.length) : line).replace(/\\/g, '/')));
 }
 
 /**
@@ -490,13 +683,13 @@ export function symbolExistsAtRev(dir, symbol, rev, pathspecs = CODE_GLOBS) {
  */
 export function lastCommitHash(dir, filePath) {
   try {
-    const raw = execFileSync(
-      'git',
+    const raw = execGit(dir,
       ['log', '--follow', '-1', '--format=%H', '--', filePath],
-      { cwd: dir, encoding: 'utf-8', stdio: ['pipe', 'pipe', 'ignore'] }
+      { encoding: 'utf-8', stdio: ['pipe', 'pipe', 'ignore'] }
     ).trim();
     return raw || null;
-  } catch {
+  } catch (err) {
+    noteExecFailure(dir, 'git log (last commit)', err);
     return null;
   }
 }

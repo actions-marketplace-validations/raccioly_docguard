@@ -38,6 +38,8 @@ jobs:
       version: ${{ steps.check.outputs.version }}
       changed: ${{ steps.check.outputs.changed }}
       brew_missing: ${{ steps.brew.outputs.brew_missing }}
+      current: ${{ steps.check.outputs.current }}
+      registry_missing: ${{ steps.registry.outputs.registry_missing }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,6 +51,7 @@ jobs:
           CURRENT=$(node -p "require('./package.json').version")
           TAG="v${CURRENT}"
           echo "current=$CURRENT"
+          echo "current=$CURRENT" >> "$GITHUB_OUTPUT"
           # TAG-DRIVEN gate (not HEAD~1): a version needs releasing iff no tag
           # v$CURRENT exists yet. The old HEAD~1 comparison skipped the release
           # whenever a push carried commits AFTER the version-bump commit (the
@@ -85,6 +88,24 @@ jobs:
           fi
           echo "brew_missing=$BEHIND" >> "$GITHUB_OUTPUT"
 
+      # The official MCP registry is another surface that falls behind on its
+      # own: publishing there was a manual step, and v0.41 through v0.47 never
+      # reached it. Once the tag exists, ask the registry what it lists as
+      # latest; the sweep publishes this version when that is older. A failed or
+      # unreadable query is `false` with a warning (fail closed). Whatever the
+      # registry returns is compared as text, never run
+      # (.github/scripts/mcp-registry.mjs).
+      # @implements docguard.release-readiness#FR-007
+      - name: Is the MCP registry behind the released version?
+        id: registry
+        run: |
+          CURRENT=$(node -p "require('./package.json').version")
+          if git ls-remote --tags origin "refs/tags/v$CURRENT" | grep -q "refs/tags/v$CURRENT$"; then
+            node .github/scripts/mcp-registry.mjs detect --version "$CURRENT"
+          else
+            echo "registry_missing=false" >> "$GITHUB_OUTPUT"
+          fi
+
   # ── Step 2: Run full test suite ────────────────────────────────────────
   test:
     needs: detect-version
@@ -103,7 +124,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node-version }}
       - name: Install dependencies
@@ -113,9 +134,84 @@ jobs:
       - name: Guard (self-check)
         run: node cli/docguard.mjs guard || [ $? -eq 2 ]
 
+  # ── Step 2b: Compare the candidate with the previous release ───────────
+  # A PR is compared with its base; a weekly release batches many PRs, so the
+  # candidate is also compared with what users run today: every finding change
+  # on the corpus must be named in the CHANGELOG section being released, and
+  # the budgets and the precision benchmark are re-run against the previous
+  # tag (specs/087-release-trend-gate). No previous tag: a notice, not a pass.
+  # @implements docguard.release-trend-gate#FR-003
+  release-gate:
+    needs: detect-version
+    if: needs.detect-version.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the previous release tag must be available
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Install
+        run: npm ci --ignore-scripts
+
+      - name: Extract the previous release beside the candidate
+        id: prev
+        shell: bash
+        run: |
+          PREV=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD 2>/dev/null || true)
+          if [ -z "$PREV" ]; then
+            echo "::notice::No previous release tag: the release trend gate has nothing to compare with and is skipped."
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/prev"
+          git archive "$PREV" | tar -x -C "$RUNNER_TEMP/prev"
+          # The previous release runs on its own runtime dependencies: share the
+          # candidate's install only when the pins are identical.
+          deps() { node -e "process.stdout.write(JSON.stringify(require(process.argv[1]).dependencies || {}))" "$1/package.json"; }
+          if [ "$(deps "$GITHUB_WORKSPACE")" = "$(deps "$RUNNER_TEMP/prev")" ]; then
+            ln -s "$GITHUB_WORKSPACE/node_modules" "$RUNNER_TEMP/prev/node_modules"
+          else
+            (cd "$RUNNER_TEMP/prev" && npm ci --omit=dev --ignore-scripts)
+          fi
+          git show "$PREV:benchmarks/baseline.json" > "$RUNNER_TEMP/prev-baseline.json"
+          echo "tag=$PREV" >> "$GITHUB_OUTPUT"
+          echo "Comparing with $PREV"
+
+      - name: Every finding change is named in the CHANGELOG
+        if: steps.prev.outputs.tag != ''
+        run: |
+          node tools/release-ab.mjs --base "$RUNNER_TEMP/prev" --head . \
+            --summary "$GITHUB_STEP_SUMMARY" --out "$RUNNER_TEMP/release-ab.json"
+
+      # A week of changes can grow a budget on purpose; the release says so in
+      # its own CHANGELOG section with a Budget-Exempt line, as a PR does in its body.
+      - name: Budgets against the previous release
+        if: steps.prev.outputs.tag != ''
+        run: |
+          node --input-type=module -e "import { readFileSync, writeFileSync } from 'node:fs'; import { changelogSection } from './tools/release-ab.mjs'; const v = JSON.parse(readFileSync('package.json', 'utf8')).version; writeFileSync(process.argv[1], changelogSection(readFileSync('CHANGELOG.md', 'utf8'), v) ?? '')" "$RUNNER_TEMP/release-notes.md"
+          node tools/budget.mjs ab --base "$RUNNER_TEMP/prev" --head . \
+            --message-file "$RUNNER_TEMP/release-notes.md" \
+            --summary "$GITHUB_STEP_SUMMARY" --out "$RUNNER_TEMP/budget.json"
+
+      # A release that corrects a fixture on purpose says so in its CHANGELOG section with
+      # a Benchmark-Rebaselined line; the file was written by the step above.
+      - name: Precision benchmark against the released baseline
+        if: steps.prev.outputs.tag != ''
+        run: |
+          node benchmarks/run.mjs --baseline "$RUNNER_TEMP/prev-baseline.json" --acknowledge-file "$RUNNER_TEMP/release-notes.md" > "$RUNNER_TEMP/benchmark.json"
+          node -e "const r=require(process.argv[1]); console.log('benchmark vs released baseline:', r.comparison.core.status); if (r.comparison.core.status !== 'PASS') process.exit(1)" "$RUNNER_TEMP/benchmark.json"
+
   # ── Step 3: Create git tag + GitHub Release ────────────────────────────
   create-release:
-    needs: [detect-version, test]
+    needs: [detect-version, test, release-gate]
     if: needs.detect-version.outputs.changed == 'true'
     runs-on: ubuntu-latest
     # Tags and creates the release with git, awk and gh only: no build, no tests.
@@ -199,7 +295,7 @@ jobs:
           unzip -l "spec-kit-docguard-v${VERSION}.zip"
 
       - name: Hand the ZIP to attach-assets
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: spec-kit-extension
           path: spec-kit-docguard-v${{ needs.detect-version.outputs.version }}.zip
@@ -284,7 +380,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
 
@@ -299,7 +395,7 @@ jobs:
           npx -y @anthropic-ai/mcpb pack . "/tmp/docguard-v${VERSION}.mcpb"
 
       - name: Hand the bundle to attach-assets
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: claude-desktop-bundle
           path: /tmp/docguard-v${{ needs.detect-version.outputs.version }}.mcpb
@@ -318,7 +414,7 @@ jobs:
       contents: write
     steps:
       - name: Receive the built assets
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: ${{ runner.temp }}/assets
           merge-multiple: true
@@ -355,7 +451,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - name: Render the formula from the published tarball and publish the tap
@@ -390,7 +486,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # MUST be >= 22.14.0. npm Trusted Publishing (OIDC) requires
           # npm CLI >= 11.5.1 AND Node >= 22.14.0, per npm's own docs.
@@ -499,7 +595,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
 
@@ -517,7 +613,7 @@ jobs:
         run: python -m build
 
       - name: Hand dist/ to publish-pypi
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pypi-dist
           path: dist/
@@ -541,7 +637,7 @@ jobs:
       id-token: write
     steps:
       - name: Receive the built distribution
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: pypi-dist
           path: dist/
@@ -569,7 +665,7 @@ jobs:
       # "InvalidDistribution: '2.5' is not a valid metadata version". v0.34.8
       # failed exactly there. websec-validator still carries that old pin and
       # will hit the same wall whenever its setuptools moves forward.
-      - uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33  # v1.14.2
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3
 
   # ── Step 7: Prepare Spec Kit community catalog submission ──────────────
   # Per spec-kit maintainer guidance (github/spec-kit#2707) and spec-kit's
@@ -653,3 +749,106 @@ jobs:
             echo
             echo "Submit it through the form (do **not** open a PR against the catalog)."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # ── Step 8: Publish to the official MCP registry ───────────────────────
+  # registry.modelcontextprotocol.io lists io.github.raccioly/docguard, and the
+  # sites that read it show whatever version it holds. Runs after the package
+  # it names is published, and on its own when the sweep finds the registry
+  # behind the released version, the same way publish-homebrew does.
+  #
+  # No secret: `mcp-publisher login github-oidc` proves the io.github.raccioly/*
+  # namespace with this repository's OIDC token, which is why the job holds
+  # id-token: write and nothing else. It checks out the RELEASED TAG so the
+  # server.json it publishes is the one that shipped, and runs no package
+  # manager or project code: the only repository scripts are read from the
+  # workflow's own commit (a sweep of an old tag predates them), and the
+  # publisher binary is fetched at a pinned version and verified with cosign.
+  # Concurrency: the workflow-wide docguard-release group runs one release or
+  # sweep at a time, so two publishes cannot overlap; a re-run that finds the
+  # version already listed ends green without publishing.
+  # @implements docguard.release-readiness#FR-007
+  publish-mcp-registry:
+    needs: [detect-version, publish-npm]
+    if: >-
+      !cancelled()
+      && (needs.detect-version.outputs.registry_missing == 'true'
+          || (needs.detect-version.outputs.changed == 'true' && needs.publish-npm.result == 'success'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      # Pinned release of github.com/modelcontextprotocol/registry (never the
+      # mutable latest URL). Update it deliberately; its cosign identity is tied to
+      # this tag.
+      MCP_PUBLISHER_VERSION: v1.8.9
+      VERSION: ${{ needs.detect-version.outputs.current }}
+    steps:
+      - name: Check out the release scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Check out the released tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/v${{ needs.detect-version.outputs.current }}
+          path: release
+          persist-credentials: false
+
+      - name: Assert the tag carries the version being published
+        run: node .github/scripts/mcp-registry.mjs assert-versions --version "$VERSION" --dir release
+
+      # The registry validates the package server.json names, and a fresh
+      # tarball can 404 for several minutes while the version is already listed.
+      - name: Wait until the package is served
+        run: node .github/scripts/mcp-registry.mjs wait-package --version "$VERSION" --wait 900
+
+      # v4.1.2. The commit SHA is the one the registry's own docs pin.
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Download and verify mcp-publisher
+        run: |
+          set -euo pipefail
+          archive="mcp-publisher_linux_amd64.tar.gz"
+          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${MCP_PUBLISHER_VERSION}"
+          mkdir -p "$RUNNER_TEMP/mcp"
+          cd "$RUNNER_TEMP/mcp"
+          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
+          curl --fail --location --silent --show-error --output "$archive.sigstore.json" "$base_url/$archive.sigstore.json"
+          cosign verify-blob \
+            --bundle "$archive.sigstore.json" \
+            --certificate-identity "https://github.com/modelcontextprotocol/registry/.github/workflows/release.yml@refs/tags/${MCP_PUBLISHER_VERSION}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com" \
+            "$archive"
+          tar xzf "$archive" mcp-publisher
+          rm -f "$archive" "$archive.sigstore.json"
+
+      # A release run and a sweep run, or a re-run, can reach this point for a
+      # version the registry already lists: that is done, not an error.
+      - name: Is this version already listed?
+        id: listed
+        run: |
+          if node .github/scripts/mcp-registry.mjs listed --version "$VERSION"; then
+            echo "listed=true" >> "$GITHUB_OUTPUT"
+            echo "The MCP registry already lists $VERSION; nothing to publish."
+          else
+            echo "listed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authenticate to the MCP registry (GitHub OIDC)
+        if: steps.listed.outputs.listed != 'true'
+        run: |
+          if [ -z "$ACTIONS_ID_TOKEN_REQUEST_URL" ]; then
+            echo "::error::ACTIONS_ID_TOKEN_REQUEST_URL is unset — this job lacks id-token: write, so github-oidc login cannot work."
+            exit 1
+          fi
+          "$RUNNER_TEMP/mcp/mcp-publisher" login github-oidc
+
+      # A duplicate-version refusal counts as success; any other failure fails
+      # the job and the next 10-minute sweep retries it.
+      - name: Publish server.json to the MCP registry
+        if: steps.listed.outputs.listed != 'true'
+        run: node .github/scripts/mcp-registry.mjs publish --bin "$RUNNER_TEMP/mcp/mcp-publisher" --dir release

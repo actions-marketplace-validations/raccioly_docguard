@@ -133,11 +133,19 @@ describe('guard precision evidence block', () => {
       // shape is a contract: it may only grow, and only with a spec. The three
       // channels added by docguard.calibrated-finding-channels are listed here
       // so an accidental field can never slip in unreviewed.
-      assert.deepEqual(Object.keys(finding).sort(), [
+      const BASE = [
         'code', 'confidence', 'disposition', 'effectiveSeverity', 'enforcement',
         'evidence', 'location', 'message', 'parserTier', 'redactedContext',
         'reportable', 'severity', 'suggestion', 'validator',
-      ], 'findings are written verbatim into shareable feedback records; their shape changes only by spec');
+      ];
+      // docguard.recorded-document-reviews#FR-006–FR-008: Freshness findings
+      // about a role document may carry its role and the measured evidence.
+      const FRESHNESS_ONLY = ['documentRole', 'staleness', 'surface'];
+      const keys = Object.keys(finding).sort();
+      assert.deepEqual(BASE.filter(k => !keys.includes(k)), [], 'findings are written verbatim into shareable feedback records; their shape changes only by spec');
+      const extra = keys.filter(k => !BASE.includes(k));
+      assert.ok(extra.every(k => FRESHNESS_ONLY.includes(k)) && (!extra.length || finding.validator === 'freshness'),
+        `findings are written verbatim into shareable feedback records; their shape changes only by spec (unexpected: ${extra.join(', ')} on ${finding.code})`);
       assert.ok(['act', 'escalate'].includes(finding.disposition));
       assert.ok(['measured', 'not-measured'].includes(finding.evidence.status));
       assert.equal(finding.location === null || typeof finding.location === 'string', true,
@@ -149,7 +157,7 @@ describe('guard precision evidence block', () => {
     const measured = spawnSync(process.execPath, [CLI, 'explain', 'SEC005'], { encoding: 'utf8' });
     assert.equal(measured.status, 0, measured.stderr);
     assert.match(measured.stdout, /Benchmark evidence:/);
-    assert.match(measured.stdout, /Precision 100% \(95% 56\.6%–100%\) over 5 labelled finding\(s\)\./);
+    assert.match(measured.stdout, /Precision 100% \(95% 56\.6%–100%\) over 5 labeled finding\(s\)\./);
 
     const unmeasured = spawnSync(process.execPath, [CLI, 'explain', 'DQ007'], { encoding: 'utf8' });
     assert.equal(unmeasured.status, 0, unmeasured.stderr);
@@ -201,11 +209,11 @@ describe('architecture evidence', () => {
   it('refuses to quote ARC001 on its own below the reporting floor and names the tier it falls back to', () => {
     const cell = PRECISION_EVIDENCE.byCode.ARC001;
     assert.ok(cell.precisionDenominator < DEFAULT_MIN_N);
-    assert.equal(cell.quotable, false, 'a single labelled finding cannot publish a rate');
+    assert.equal(cell.quotable, false, 'a single labeled finding cannot publish a rate');
     assert.ok(cell.precisionInterval[0] < 1, 'the Wilson lower bound is the honest read');
     assert.ok(cell.backoff, 'a measured cell below the floor names a coarser measured tier');
     assert.ok(['validator', 'aggregate'].includes(cell.backoff.tier));
-    assert.match(describeEvidenceForCode('ARC001').join(' '), /Measured on 2 labelled case/);
+    assert.match(describeEvidenceForCode('ARC001').join(' '), /Measured on 2 labeled case/);
   });
 
   it('still reports the other architecture codes as never benchmarked', () => {

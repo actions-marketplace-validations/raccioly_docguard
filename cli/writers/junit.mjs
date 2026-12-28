@@ -27,10 +27,15 @@ function esc(s) {
     .replace(/'/g, '&apos;');
 }
 
+import { MIRROR_DRIFT_CODES } from '../shared-mirrors.mjs';
+
 function findingLine(f) {
   const code = f.code ? `[${f.code}] ` : '';
   const loc = f.location ? ` (${f.location})` : '';
-  return `${code}${f.message}${loc}`;
+  const ctx = f.context ? ` [context: ${f.context}]` : '';
+  // docguard.file-kinds#FR-014: identical mirrors carry one finding; the other paths stay in the failure text.
+  const also = Array.isArray(f.mirrors) && f.mirrors.length > 1 && !MIRROR_DRIFT_CODES.has(f.code) ? ` [also in: ${f.mirrors.slice(1).join(', ')}]` : '';
+  return `${code}${f.message}${loc}${ctx}${also}`;
 }
 
 /**
@@ -44,6 +49,7 @@ export function toJUnit(data) {
   const cases = [];
   let failures = 0, errorCount = 0, skipped = 0;
 
+  let extraCases = 0;
   for (const v of data.validators || []) {
     const vFindings = Array.isArray(v.findings)
       ? v.findings
@@ -52,7 +58,23 @@ export function toJUnit(data) {
     const warns = vFindings.filter(f => (f.effectiveSeverity || f.severity) !== 'error');
     const attrs = `name="${esc(v.name)}" classname="docguard.guard"`;
 
-    if (v.status === 'skipped' || v.status === 'na') {
+    // docguard.verdict-contract#FR-014: the verdict decides first; a result
+    // without one (older JSON piped in) falls through to the status branches.
+    // specs/097 FR-015: an unexamined validator under strict carries its cause and fix.
+    const u = (data.strict?.unexamined || []).find(x => x.validator === v.key);
+    const why = () => esc(`${v.verdict}${u?.cause ? ` (${u.cause})` : ''}: ${v.applicability?.reason || 'no reason recorded'}${u?.howToConfigure ? ` To fix: ${u.howToConfigure}` : ''}`);
+    if (v.verdict === 'blocked') {
+      errorCount++;
+      const body = (v.errors || []).join('\n') || v.applicability?.reason || 'validator could not run';
+      cases.push(
+        `    <testcase ${attrs}>\n` +
+        `      <error message="${why()}" type="docguard.blocked">${esc(body)}</error>\n` +
+        `    </testcase>`
+      );
+    } else if ((v.verdict === 'inconclusive' || v.verdict === 'empty') && errors.length === 0 && warns.length === 0) {
+      skipped++;
+      cases.push(`    <testcase ${attrs}><skipped message="${why()}"/></testcase>`);
+    } else if (v.verdict === 'skipped' || v.status === 'skipped' || v.status === 'na') {
       skipped++;
       cases.push(`    <testcase ${attrs}><skipped/></testcase>`);
     } else if (errors.length > 0) {
@@ -84,9 +106,17 @@ export function toJUnit(data) {
     } else {
       cases.push(`    <testcase ${attrs}/>`);
     }
+    // specs/097 FR-021: documents a validator did not examine while it examined others are
+    // their own case, rendered the way an unexamined validator is (skipped, with cause and fix).
+    if (u?.documents?.length && u.blocking) {
+      skipped++;
+      extraCases++;
+      const docAttrs = `name="${esc(`${v.name}: unexamined documents`)}" classname="docguard.guard"`;
+      cases.push(`    <testcase ${docAttrs}><skipped message="${esc(`${u.cause ? `(${u.cause}) ` : ''}${u.reason}${u.howToConfigure ? ` To fix: ${u.howToConfigure}` : ''}`)}"/></testcase>`);
+    }
   }
 
-  const total = (data.validators || []).length;
+  const total = (data.validators || []).length + extraCases;
   const suiteAttrs =
     `name="docguard guard — ${esc(data.project || 'project')}" ` +
     `tests="${total}" failures="${failures}" errors="${errorCount}" skipped="${skipped}" ` +

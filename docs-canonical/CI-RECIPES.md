@@ -1,6 +1,6 @@
 # CI Recipes
 
-<!-- docguard:last-reviewed 2026-10-13 -->
+<!-- docguard:last-reviewed 2026-12-15 -->
 <!-- docguard:status active -->
 
 ## Recipe 1 — Guard (mandatory CI gate)
@@ -13,9 +13,39 @@ Use a fixed tool version, full Git history for freshness, and explicit warning p
 node_modules/.bin/docguard ci --format json --no-history > docguard-report.json
 ```
 
-The CLI exits 0 for pass, 1 for failure, and 2 for warning-only results. A plain shell step treats both 1 and 2 as failures. To permit warnings, capture the exit status explicitly and allow only 0 or 2. To block warnings, use `ci --fail-on-warning`. Severity overrides retain their configured meaning.
+`docguard guard` exit codes:
 
-To adopt the gate on a repository that already has findings, run `guard --update-baseline` once and commit `.docguard.baseline.json`. Guard and `ci` then suppress up to the frozen number of each finding, report how many they suppressed, and gate everything new; `--no-baseline` shows everything for one run. A finding is matched by its code, file path without line number, and message with numbers masked. TRC004's trailing IR soft-match hint is left out, so adding an unrelated test file does not bring a frozen finding back. A baseline written by an earlier release still matches, and `--update-baseline` rewrites it in the current form (`specs/052-baseline-stable-fingerprint`).
+- 0: pass.
+- 1: errors. With `--fail-on-warning`, warnings also give 1.
+- 2: warnings only. With `--warnings-exit-zero`, warnings give 0, for a hook that must not block.
+- 3: errors in a project with no `.docguard.json`.
+- 4: strict. A check that applies examined nothing, or a check that had to decide did not (see below).
+
+Errors win over every other code. `docguard ci` exits only 0, 1 or 2. A blocked run is 1: errors, a score under `--threshold`, `--fail-on-warning`, or a strict block. Warnings only is 2. A plain shell step treats both 1 and 2 as failures. To permit warnings, capture the exit status and allow only 0 or 2. To block warnings, use `ci --fail-on-warning`. Severity overrides keep their configured meaning.
+
+Exit 2 means "warnings, not gated". A wrapper that accepts it (`docguard ci || [ $? -eq 2 ]`) hides every warning from then on, including new ones. To gate without failing on today's warnings, use the warning gate. Run `docguard guard --update-baseline`. Commit the finding baseline (`.docguard.baseline.json`, or `.docguard/baseline.json` after `upgrade --consolidate-state`). Then run `docguard ci --fail-on-warning`. Existing warnings stay accepted, and a new one fails. `ci` prints this as its closing line when warnings pass ungated, and `docguard init --with ci` writes a new workflow with the warning gate. In JSON, `blockedBy` lists every cause that blocks a run (`errors`, `unexamined`, `undecided`, `warnings`, `threshold`, `unknown`) beside `outcome`, so a pipeline can tell an error from a validator that examined nothing.
+
+The guard JSON also carries `exitCode`, `enforcement` and `checkCoverage`.
+
+### The ratchet: totals that may not get worse
+
+The finding baseline above hides each known finding. The ratchet file (`.docguard-ratchet.json`, or `.docguard/ratchet.json` after `upgrade --consolidate-state`; specs/115-ratchet-gate) holds totals instead: the score, the blocking findings, and each validator's failures. Use the finding baseline to start gating new findings; use the ratchet to promise that nothing gets worse while old findings are paid down. They work together.
+
+```bash
+docguard ratchet --update                                   # write today's totals; commit the file
+docguard ci --ratchet --base "origin/${GITHUB_BASE_REF}"    # pull request: compare with the target branch's file
+docguard ci --ratchet --base HEAD~1                         # push: compare with the file as committed before this push
+```
+
+Always pass `--base` in CI. Without it, `ci --ratchet` compares with the ratchet file in the checkout, which the pull request itself can lower; it then prints a note that the file is not protected. (In a GitHub Actions workflow the pull-request line is `--base "origin/${{ github.base_ref }}"`, after a fetch of that branch.) Turning a validator off is worse too: a validator the ratchet records and the run does not have fails as "validator X no longer runs", unless an exception names it. `--ratchet` is one gate on its own: combining it with `--threshold`, `--fail-on-warning` or `--fail-on-inconclusive` is refused (exit 2); run those as a separate step. `--base` must not start with `-`, and every ratchet file path stays inside the project.
+
+With `--ratchet`, the exit code is 0 (nothing worse), 1 (worse) or 2 (cannot compare: no ratchet file, an unknown base, or a file from another DocGuard version, which needs `ratchet --update`). A committed ratchet file that is lower than the base also fails, so the bar cannot be lowered quietly. Freshness, generated-staleness and suppressions depend on the clock, and diff-suspicion on the size of the last commit; they are reported but not gated unless `ratchet.gate` lists them. `.docguard-ratchet-exceptions.json` holds reasoned exceptions (`{ "exceptions": [{ "target": "score", "accept": 75, "reason": "..." }] }`), printed on every run.
+
+**Exit 4 under the strict default.** `guard` exits 4 when a validator that applies to the project examined nothing for a reason the project can resolve (or could not observe at all), and `ci` blocks with `CI_STRICT_UNEXAMINED`. A pipeline that fails on any non-zero exit fails on 4, which is the point: the job log carries the Adopt block, with each validator's cause and fix, and the "DocGuard could not read" block, which never changes the exit code. The Action turns 4 into a failed step with a message that says so; the GitLab component and `templates/ci/github-actions.yml` pass the exit code through.
+
+For a staged rollout, either pin the release line the project already passes with `"enforcement": { "mode": "strict", "asOf": "0.47" }` in `.docguard.json` (checks added to strict later are reported as pending and do not change the exit code), or stay on the earlier behavior with `"enforcement": "standard"`. A `"validators": { "<key>": false }` entry in `.docguard.json` does not switch a check off under strict (guard names the entries it did not honor); a reasoned waiver or `"enforcement": "standard"` does. Do not make the pipeline swallow exit 4 with `|| true`: the run then reads green for a check that examined nothing. `docguard upgrade` prints what the default changes for a project, read-only, and `docs/upgrading-to-strict.md` walks through the ways forward.
+
+To adopt the gate on a repository that already has findings, run `guard --update-baseline` once and commit the baseline (`.docguard.baseline.json`, or `.docguard/baseline.json` after `upgrade --consolidate-state`). Guard and `ci` then suppress up to the frozen number of each finding, report how many they suppressed, and gate everything new; `--no-baseline` shows everything for one run. A finding is matched by its code, file path without line number, and message with numbers masked. TRC004's trailing IR soft-match hint is left out, so adding an unrelated test file does not bring a frozen finding back. A baseline written by an earlier release still matches, and `--update-baseline` rewrites it in the current form (`specs/052-baseline-stable-fingerprint`).
 
 When `.docguard-evidence.json` exists, guard also evaluates its declarations.
 Contradictions are high-confidence errors. Stale input digests, missing or
@@ -117,6 +147,20 @@ the Actions secret `HOMEBREW_TAP_DEPLOY_KEY`. Without the secret the job warns
 and skips. With it, the 10-minute sweep retries until the tap serves the
 released version.
 
+The `publish-mcp-registry` job lists each release in the official MCP registry
+(`registry.modelcontextprotocol.io`, server `io.github.raccioly/docguard`)
+once npm serves the package `server.json` names
+(`specs/026-release-readiness` FR-007). It holds `contents: read` and
+`id-token: write` only, with no stored secret: `mcp-publisher login
+github-oidc` proves the `io.github.raccioly/*` namespace with the repository's
+OIDC token. It checks out the released tag, asserts that `server.json` and
+`package.json` carry the version being published, verifies a pinned
+`mcp-publisher` with cosign, skips when the registry already lists the version,
+and counts a duplicate-version refusal as success. `detect-version` also
+reports `registry_missing` when the tag exists and the registry's latest is
+older, so the 10-minute sweep backfills a listing that fell behind. An
+unreadable registry answer publishes nothing and warns.
+
 Do not use a post-approval `workflow_run` listener as the release continuation.
 The approval-required completion is the event that listener observes; approving
 the held run executes its jobs without producing a second completion event for
@@ -162,19 +206,46 @@ budgets even when read in batches; the outcome then records the skipped
 commits as `narrowedFrom`. Any other `--since` blocks with SPC006 and writes
 nothing (`specs/028-completion-revision-anchoring`).
 
+Close a spec in one commit, with no hand edit of `.docguard-specs.json`
+(`specs/101-completion-one-commit`): tick the last task, run `docguard specs
+--write`, then `docguard specs complete --id <spec-id> --since <ref>
+--canonical-doc <path> --persistence living --reason "<reviewed outcome>"
+--write` (`--canonical-doc` is repeatable; both flags also exist on `specs
+approve`), and commit once. Ticking boxes in the completing spec's own
+`tasks.md` is part of closing it; any other change to that file, or a tick in
+another spec's, still blocks. The tick, the registry record and the outcome land
+in one commit, so a gate that runs `guard` on every commit never sees DLC002 or
+a half-written record. Several completions can share that commit: the registry,
+active context and outcome blocks they write do not count as changes.
+
+The record survives a squash merge and a rebase. Each outcome also records the
+git blob of every evidence file (the `Blobs:` segment of its line in the spec's
+outcome block), and a recorded revision that is no longer an ancestor of `HEAD`
+is still anchored when the commit that landed the record has those blobs. Guard
+reports `SPR008` only when the evidence changed between review and landing (the
+message names the files), or for a record written before blobs were recorded;
+`docguard specs reanchor --id <spec-id> --write` moves such a record to the first
+commit on HEAD's first-parent history whose evidence files are byte-identical,
+and adds the blobs (`specs/028-completion-revision-anchoring`,
+`specs/101-completion-one-commit`). When no commit carries those bytes, or the
+old revision no longer resolves, `--to <merge commit> --reason "<why>"` records
+an attested anchor and the evidence files that differ. When one spec has
+dangling revisions from different merges, add `--from <revision>` so each is
+attested to its own merge. The next `specs complete` takes the landing commit as
+its diff base, so `--since` is needed only when no commit carries the evidence.
+
+A pull request that edits a closed spec's evidence files needs the spec closed again in the same pull request, and the gate says so: on the merge ref the commit that
+landed the record is the main branch's squash commit, whose files match the record, so
+SPR008 cannot see the edit, and `SPR011` (a warning, which strict fails on) compares the
+record's blobs with `HEAD`'s files instead (`specs/103-completion-upkeep`). It reads only
+`HEAD`'s tree, so a shallow clone is enough, and it skips the spec's canonical
+documents and hub files (four or more specs list them). A gate that runs guard on every commit and fails on warnings stays clean when the edit is not committed first: run `specs complete` with the evidence edit uncommitted and commit both together. `docguard specs complete --stale --reason "<text>" --write` closes every
+flagged spec in one transaction; commit its result with the change.
+
 Under squash merges, run completions on a branch whose HEAD is the default
-branch's tip, run as many `specs complete --write` as needed (the registry,
-active context and outcome blocks they write do not count as changes), and
-commit once. Every outcome then records a revision that stays on the default
-branch. A completion recorded on a PR branch's own commit would be discarded by
-the squash, and `specs complete` warns when that is about to happen. Guard
-reports such a revision as `SPR008`; `docguard specs reanchor --id <spec-id>
---write` moves it to the first commit on HEAD's first-parent history whose
-evidence files are byte-identical (`specs/028-completion-revision-anchoring`).
-When no commit carries those bytes, or the old revision no longer resolves,
-`--to <merge commit> --reason "<why>"` records an attested anchor and the
-evidence files that differ. When one spec has dangling revisions from different
-merges, add `--from <revision>` so each is attested to its own merge.
+branch's tip when a record carries no evidence blobs (one written before they
+were recorded): every outcome then records a revision that stays on the default
+branch, and `specs complete` warns when it does not.
 
 ## Recipe 3c — Spec-first gate
 
@@ -230,6 +301,37 @@ An unmeasurable base is inconclusive, never a pass. To reproduce the table
 locally, run `git worktree add ../base origin/main` and then
 `npm run budget -- --base ../base` (`specs/031-non-regression-budgets`).
 
+## Recipe 3f — Release trend gate
+
+A pull request is compared with its base. A scheduled release batches many pull
+requests, so the `release-gate` job in `release.yml` also compares the
+candidate with the previous release tag before anything is tagged or published
+(`specs/087-release-trend-gate`):
+
+1. **Finding changes.** `node tools/release-ab.mjs` runs the previous
+   release's CLI and the candidate over the corpus in `release-gate.json`: the
+   repository itself, `benchmarks/fixtures/*` and
+   `benchmarks/agent-context/fixtures/*`. Each directory gets one fresh
+   one-commit copy per CLI, and the runs are serial. Findings are compared as
+   multisets of stable fingerprints, along with exit codes and validator
+   statuses.
+2. **Explanations.** The gate fails unless the CHANGELOG section being
+   released names every code whose findings changed. An exit-code change needs
+   an `Exit codes:` line. A code whose message carries a date or timing goes in
+   `volatileCodes`, with a reason, and is compared by count. A code a corpus
+   directory cannot judge goes in that entry's `ignoreCodes`, with a reason.
+   Both are listed in the summary, never hidden.
+3. **Budgets and precision.** `tools/budget.mjs ab` and the precision
+   benchmark are re-run with the previous release as the base. The release's
+   CHANGELOG section is the message file, so a plain
+   `Budget-Exempt: <metric> — <reason>` line there waives one metric, as it
+   does in a PR body, and a `Benchmark-Rebaselined: <case id> — <reason>` line
+   acknowledges a fixture corrected on purpose (the case's other regressions
+   still fail; a line with nothing to acknowledge fails as stale).
+
+With no previous tag the job prints a notice and skips. To run it locally:
+`git archive v0.45.2 | tar -x -C ../prev && ln -s "$PWD/node_modules" ../prev/ && node tools/release-ab.mjs --base ../prev --head .`.
+
 Guard time is each tree's median of `samples` rounds (5 in `budgets.json`),
 and the tree that runs first alternates between rounds. A median of N samples
 ignores up to (N − 1) / 2 slowed samples of either tree: with five rounds, two
@@ -245,6 +347,8 @@ moves the two medians only one sample apart. A difference under the floor
 `docguard anchors accept` records a reviewed link in
 `.docguard-anchor-lock.jsonl`, together with a reason, the fingerprints it
 replaced, and a `bulk` flag when it covers more than one link.
+
+After `upgrade --consolidate-state --write` the lock is `.docguard/anchor-lock.jsonl`. Use that path in `CODEOWNERS` and `.gitattributes`; the upgrade rewrites the `.gitattributes` line. The State files table in [DATA-MODEL.md](DATA-MODEL.md#state-files) lists every canonical and legacy name.
 
 **DocGuard authenticates nobody.** An agent can run `accept` as easily as a
 person, so require human review of the lock in the forge. Add this to
@@ -263,8 +367,13 @@ branches that review links of the same spec merge without a conflict:
 
 `docguard anchors accept … --gitattributes` adds that line; DocGuard never
 edits `.gitattributes` without the flag. If a union merge keeps two different
-lines for one link, guard reports ANC009 and treats the link as unreviewed
-until someone accepts it again.
+lines for one link, DocGuard reads the one whose recorded fingerprints match
+the code and the requirement as they are now, so the merge never fails a gate
+by itself; the link needs review (ANC001 or ANC002) only when neither line
+matches. The next `accept` writes one line per link, and `docguard anchors
+merge --write` does the same without accepting anything. Without the union
+line, a merge that conflicts in the lock leaves git conflict markers (ANC005);
+`docguard anchors merge --write` keeps both sides and resolves them.
 
 **Adoption.** Run `docguard anchors accept --baseline --bulk --reason "<why>"`
 once, and commit the lock. Baselined links are never counted as reviewed;
@@ -295,7 +404,7 @@ Use guard findings and declared verification evidence for enforcement. A high sc
 
 ## Recipe 1b — GitLab CI / Jenkins (JUnit output)
 
-`guard --format sarif` emits SARIF 2.1.0 for GitHub Code Scanning and enterprise dashboards. Every result carries the finding's channels in `properties`: `disposition` (`act` when DocGuard names the correction, `escalate` when the judgement is the reader's), `confidence`, `evidence` (`measured` or `not-measured`), `parserTier`, `reportable`, `suggestionKind`, and the intrinsic and effective severities. Gate automation on `disposition` rather than severity alone — a blocking result can still be an escalation, and applying an automated fix to one silences a signal without resolving it. `parserTier` of `regex-fallback` or `fallback-language` means no syntax tree was available for that file, so absence of a result there is weak evidence.
+`guard --format sarif` emits SARIF 2.1.0 for GitHub Code Scanning and enterprise dashboards. Every result carries the finding's channels in `properties`: `disposition` (`act` when DocGuard names the correction, `escalate` when the judgment is the reader's), `confidence`, `evidence` (`measured` or `not-measured`), `parserTier`, `reportable`, `suggestionKind`, and the intrinsic and effective severities. Gate automation on `disposition` rather than severity alone — a blocking result can still be an escalation, and applying an automated fix to one silences a signal without resolving it. `parserTier` of `regex-fallback` or `fallback-language` means no syntax tree was available for that file, so absence of a result there is weak evidence.
 
 `guard --format junit` emits a test report suitable for GitLab/Jenkins ingestion. Install a fixed DocGuard version in the job, capture the exit status, and upload the report even on failures. Permitting exit 2 is an explicit warning policy; other nonzero statuses remain failures.
 
@@ -327,13 +436,13 @@ Treat a core comparison failure as a quality regression. In the network-free run
 
 `docguard hooks --type pre-commit` installs a local gate that prefers the repository's installed DocGuard binary. The hook blocks an unavailable runtime. When husky, lefthook or simple-git-hooks owns the hook, DocGuard writes nothing and prints the line to add to that manager's configuration. `--auto-fix` additionally applies mechanical fixes and stages their output; enable it only when that mutation is intended.
 
-A Git hook lives in the shared `.git/hooks` and is active on every branch and linked worktree, while `.docguard.json` is a branch-local tracked file. The installed hook therefore skips any working tree with no `.docguard.json` and lets the commit through, and treats guard exit `3` (errors in an uninitialised project) as allowed rather than blocking. A project that never adopted DocGuard is not blocked by a hook installed from another branch; adopted projects are gated exactly as before.
+A Git hook lives in the shared `.git/hooks` and is active on every branch and linked worktree, while `.docguard.json` is a branch-local tracked file. The installed hook therefore skips any working tree with no `.docguard.json` and lets the commit through, and treats guard exit `3` (errors in an uninitialized project) as allowed rather than blocking. A project that never adopted DocGuard is not blocked by a hook installed from another branch; adopted projects are gated exactly as before.
 
 Regenerate installed hooks after upgrading to pick up changes in hook behavior. The pre-push score hook parses real JSON and enforces its configured minimum; it complements the full CI gate. Local hooks can be bypassed, so protected merges remain necessary for shared enforcement.
 
 ## Recipe 5 — Pre-commit lite (changed files only)
 
-`guard --changed-only --since <ref>` runs its curated validator subset with changed-file scoping, plus explicitly escalated validators. Use a full guard at the merge boundary. The entry point and `guard.mjs` define the current subset; a copied list in this recipe would drift.
+`guard --changed-only --since <ref>` runs its curated validator subset with changed-file scoping, plus explicitly escalated validators. Use a full guard at the merge boundary. The entry point and `guard.mjs` define the current subset; a copied list in this recipe would drift. Without `--since`, a tree with pending tracked changes is compared with `HEAD`, and a clean tree compares `HEAD~1..HEAD`; pass `--since` in CI.
 
 ## Permissions cheatsheet
 
@@ -352,3 +461,9 @@ Regenerate installed hooks after upgrading to pick up changes in hook behavior. 
 ## Action outputs reference
 
 Read the outputs declared in `action.yml` and the command's JSON schema before wiring downstream steps. Preserve unknown/unverified values. An integrity digest detects changes to covered report data; it is neither a trusted signature nor proof of a correct scanner.
+
+## Revision History
+
+| Version | Date | Author | Changes |
+|---------|------|--------|---------|
+| 1.1.0 | 2026-12-15 | DocGuard Team | Freshness review after v0.54.0: the full exit code list for `guard` (0 to 4) and `ci` (0 to 2), `--fail-on-warning` and `--warnings-exit-zero`, the finding baseline and ratchet state file names, American spelling |

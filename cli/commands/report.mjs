@@ -1,6 +1,8 @@
 /**
  * Report Command — Compliance-evidence bundle for audits.
  *
+ * @implements docguard.audit-code-fixes#FR-009
+ *
  * `docguard report` runs guard + score internally and emits a deterministic
  * evidence report: who/what/when (git commit, branch, tool version), the
  * guard verdict per validator, the findings summary, the CDD score with its
@@ -162,7 +164,7 @@ export function toMarkdown(r) {
     lines.push(`| Findings by disposition | ${d.act} to fix, ${d.escalate} to review${unclassified} — \`escalate\` means DocGuard reported a signal, not a defect it established |`);
   }
   if (r.guard.baselineSuppressed > 0) {
-    lines.push(`| Baseline | ⚠️ ${r.guard.baselineSuppressed} pre-existing finding(s) suppressed by \`.docguard.baseline.json\` — not reflected in the counts above |`);
+    lines.push(`| Baseline | ⚠️ ${r.guard.baselineSuppressed} pre-existing finding(s) suppressed by \`.docguard/baseline.json\` (or \`.docguard.baseline.json\`) — not reflected in the counts above |`);
   }
   lines.push(`| ALCOA+ data integrity | ${r.alcoa.score}% (${r.alcoa.met}/${r.alcoa.total} attributes) |`);
   lines.push(`| Profile | ${r.project.profile} (${r.project.type}) |`);
@@ -196,7 +198,7 @@ export function toMarkdown(r) {
     // the decision; evidence is whether the reviewed corpus ever measured the
     // code at all — for most codes it has not, and that is a fact about
     // DocGuard's benchmark coverage, not about these findings being wrong.
-    lines.push('**Severity** — does CI block. **Disposition** — `act`: DocGuard asserts a defect and names the correction; `escalate`: DocGuard observed a signal and the judgement belongs to the reader. **Confidence** — how sure the detector is of its observation, not how urgent the finding is. **Evidence** — `measured`: the reviewed precision corpus covers this code; `not-measured`: it does not, so the confidence label is a maintainer\'s prior. **Parser** — which analyzer produced it; `regex-fallback` or `fallback-language` means no syntax tree was available, so *absence* of a finding in those files is weak evidence. These axes are independent: a blocking `error` can be an `escalate`.');
+    lines.push('**Severity** — does CI block. **Disposition** — `act`: DocGuard asserts a defect and names the correction; `escalate`: DocGuard observed a signal and the judgment belongs to the reader. **Confidence** — how sure the detector is of its observation, not how urgent the finding is. **Evidence** — `measured`: the reviewed precision corpus covers this code; `not-measured`: it does not, so the confidence label is a maintainer\'s prior. **Parser** — which analyzer produced it; `regex-fallback` or `fallback-language` means no syntax tree was available, so *absence* of a finding in those files is weak evidence. These axes are independent: a blocking `error` can be an `escalate`.');
   }
   lines.push('');
 

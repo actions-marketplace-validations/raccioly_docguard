@@ -18,8 +18,10 @@
  * footprint stays at exactly one package (+ its @babel/types tree).
  */
 
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { extname } from 'node:path';
+import { currentRunContext } from '../run-context.mjs';
 
 // @babel/parser is a declared runtime dependency, so a normal `npm i` / `npx`
 // install always has it. But we load it OPTIONALLY (sync require in a try) so
@@ -56,6 +58,10 @@ function pluginsFor(filename) {
   return ['jsx', ...base];
 }
 
+export const AST_CACHE_MAX_ENTRIES = 128;
+export const AST_CACHE_MAX_BYTES = 8 * 1024 * 1024;
+const _astCacheBytes = new WeakMap();
+
 /**
  * Parse JS/TS source into a Babel AST.
  * @returns {{ ast: object|null, ok: boolean, error: string|null }}
@@ -64,16 +70,65 @@ function pluginsFor(filename) {
  */
 export function parseJsTs(content, filename = 'file.ts') {
   if (!_babelParse) return { ast: null, ok: false, error: '@babel/parser unavailable (regex fallback in effect)' };
+  const ctx = currentRunContext();
+  const str = typeof content === 'string' ? content : String(content);
+  const canCache = ctx && str.length <= 512_000;
+  let cacheKey = null;
+  if (canCache) {
+    const ext = extname(filename || '').toLowerCase();
+    cacheKey = `${ext}\0${str.length}\0${createHash('sha1').update(str).digest('hex')}`;
+    if (ctx.ast.has(cacheKey)) {
+      const hit = ctx.ast.get(cacheKey);
+      // Refresh LRU position without storing oversized wrapper objects in callers' view
+      ctx.ast.delete(cacheKey);
+      ctx.ast.set(cacheKey, hit);
+      return hit;
+    }
+  }
+  let res;
   try {
-    const ast = _babelParse(String(content), {
+    const ast = _babelParse(str, {
       sourceType: 'unambiguous',
       allowReturnOutsideFunction: true,
       errorRecovery: true,
       plugins: pluginsFor(filename),
     });
-    return { ast, ok: true, error: null };
+    res = { ast, ok: true, error: null };
   } catch (err) {
-    return { ast: null, ok: false, error: err && err.message ? err.message : String(err) };
+    res = { ast: null, ok: false, error: err && err.message ? err.message : String(err) };
+  }
+  if (canCache) {
+    let bytes = _astCacheBytes.get(ctx.ast) || 0;
+    const weights = _astCacheBytes.get(res) || str.length;
+    _astCacheBytes.set(res, weights);
+    while (ctx.ast.size >= AST_CACHE_MAX_ENTRIES || (ctx.ast.size > 0 && bytes + str.length > AST_CACHE_MAX_BYTES)) {
+      const oldestKey = ctx.ast.keys().next().value;
+      const oldestVal = ctx.ast.get(oldestKey);
+      ctx.ast.delete(oldestKey);
+      bytes = Math.max(0, bytes - (_astCacheBytes.get(oldestVal) || 0));
+    }
+    ctx.ast.set(cacheKey, res);
+    _astCacheBytes.set(ctx.ast, bytes + str.length);
+  }
+  return res;
+}
+
+/**
+ * Strict Babel parse (no error recovery) for verifying whether comment text
+ * is valid executable JS/TS code.
+ */
+export function parseJsTsStrict(content, filename = 'file.ts') {
+  if (!_babelParse) return { ast: null, ok: false };
+  try {
+    const ast = _babelParse(String(content), {
+      sourceType: 'unambiguous',
+      allowReturnOutsideFunction: true,
+      errorRecovery: false,
+      plugins: pluginsFor(filename),
+    });
+    return { ast, ok: true };
+  } catch {
+    return { ast: null, ok: false };
   }
 }
 
@@ -196,6 +251,24 @@ const DRIZZLE_TABLE_FNS = new Set(['pgTable', 'mysqlTable', 'sqliteTable']);
  * Kinds: 'zod' (z.object), 'drizzle' (pg/mysql/sqliteTable), 'mongoose'
  * (new Schema / new mongoose.Schema).
  */
+const ZOD_CHAIN_METHODS = new Set([
+  'strict', 'partial', 'deepPartial', 'passthrough', 'strip', 'extend', 'merge',
+  'pick', 'omit', 'refine', 'superRefine', 'transform', 'describe',
+  'optional', 'nullable', 'nullish', 'default', 'catch', 'readonly',
+  'brand', 'catchall', 'pipe',
+]);
+
+function unwrapZodObjectCall(node) {
+  let cur = node;
+  while (cur && cur.type === 'CallExpression' && cur.callee?.type === 'MemberExpression' && !cur.callee.computed) {
+    if (calleeName(cur.callee) === 'z.object') return cur;
+    const prop = cur.callee.property?.name;
+    if (!prop || !ZOD_CHAIN_METHODS.has(prop)) break;
+    cur = cur.callee.object;
+  }
+  return null;
+}
+
 export function extractJsSchemaBodies(content, filename = 'file.ts') {
   const { ast, ok } = parseJsTs(content, filename);
   if (!ok || !ast) return null;
@@ -208,10 +281,10 @@ export function extractJsSchemaBodies(content, filename = 'file.ts') {
     const init = node.init;
     if (!init) return;
 
-    // Zod: const X = z.object({ ... })  (also z.object(...).strict() etc. —
-    // we match the inner-most z.object call's object arg).
-    if (init.type === 'CallExpression' && calleeName(init.callee) === 'z.object') {
-      const arg = init.arguments[0];
+    // Zod: const X = z.object({ ... }) and chained wrappers (.strict(), .partial(), .extend(), etc.)
+    const zodCall = unwrapZodObjectCall(init);
+    if (zodCall) {
+      const arg = zodCall.arguments[0];
       if (arg && arg.type === 'ObjectExpression') {
         out.push({ kind: 'zod', name, table: null, body: objectInner(content, arg) });
       }
@@ -438,7 +511,8 @@ function expressRouteBindings(ast) {
     }
   });
   walk(ast, node => {
-    if (node.type !== 'VariableDeclarator' || node.id?.type !== 'Identifier' || node.init?.type !== 'CallExpression') return;
+    if (node.type !== 'VariableDeclarator' || node.id?.type !== 'Identifier') return;
+    if (node.init?.type !== 'CallExpression' && node.init?.type !== 'NewExpression') return;
     const factory = calleeName(node.init.callee);
     if (factories.has(factory)) bindings.add(node.id.name);
   });

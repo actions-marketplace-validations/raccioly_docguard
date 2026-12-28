@@ -28,12 +28,20 @@ import { execFileSync } from 'node:child_process';
 import { resolve, relative, isAbsolute, sep } from 'node:path';
 import { loadIgnorePatterns } from '../shared.mjs';
 import { OWN_STATE_PATHSPEC } from '../shared-git.mjs';
+import { rootAgentDocs } from '../shared-agent-instructions.mjs';
+import { fileKind } from '../shared-file-kind.mjs';
+import { unreadEntry } from '../shared-labels.mjs';
+import { nonEnglishDocument } from '../shared-doc-language.mjs';
+import { codeExtensionAlternation } from '../shared-languages.mjs';
 
 
 // Numbers are only claims when adjacent to a recognized unit.
 const NUMBER_PATTERNS = [
   { kind: 'duration', re: /\b(\d+(?:\.\d+)?)\s*(milliseconds?|ms|seconds?|secs?|minutes?|mins?|hours?|hrs?|days?|weeks?|months?|years?)\b/gi },
   { kind: 'rate',     re: /\b(\d+)\s*(?:\/|\bper\b|\breq(?:uests?)?\s*\/?)\s*(s|sec|seconds?|min|minutes?|hours?|h)\b/gi },
+  // docguard.documented-quantities#FR-001: a bare `s` attached to the number (`~15s`, `(20s)`). Up to three
+  // digits, so a decade (`1990s`) is not a duration, and never `10s of` (tens of).
+  { kind: 'duration', re: /(?<![\w.$])~?(\d{1,3}(?:\.\d+)?)(s)(?![\w'’-])(?!\s+of\b)/g },
   // Field report #6: the noun list IS the precision mechanism — a number is only
   // a claim when it sits next to a recognized "registered-unit" noun. The gap that
   // shipped a wrong "16 extractors" past every check was simply that "extractors"
@@ -48,7 +56,10 @@ const NUMBER_PATTERNS = [
 const ENUM_LIST_RE = /\b[A-Z][A-Z0-9_]{2,}(?:\s*(?:\/|,|\||\bor\b)\s*[A-Z][A-Z0-9_]{2,}){1,}\b/g;
 const ENUM_CONTEXT_RE = /\b(status|state|enum|values?|one of|phase|stage|transitions?)\b/i;
 
-export const SEMANTIC_COVERAGE_LIMITATION = 'Semantic claim discovery is limited to docs-canonical/**/*.md, explicitly mapped Markdown document roles, README.md, and AGENTS.md, subject to ignores, safety checks, and scan budgets. Other resolved documentation homes are unscanned/unsupported by this extractor; guard coverage labels do not extend this scope. Hashes cover only captured document and cited-source inputs, not all documentation or factual correctness.';
+// specs/107-language-registry: a cited code or data path, optionally with a `:line` reference.
+const CITED_PATH_RE = new RegExp(`(?:\\.(?:${codeExtensionAlternation(['.sql', '.yaml', '.yml', '.json'])})|(?:^|\\/)\\.env(?:\\.[\\w.-]+)?)(?::\\d+(?:-\\d+)?)?$`);
+
+export const SEMANTIC_COVERAGE_LIMITATION = 'Semantic claim discovery is limited to docs-canonical/**/*.md, explicitly mapped Markdown document roles, README.md, and the root-level agent-instruction documents (AGENTS.md, CLAUDE.md, GEMINI.md, .github/copilot-instructions.md, configured agent files), subject to ignores, safety checks, and scan budgets. Other resolved documentation homes are unscanned/unsupported by this extractor; guard coverage labels do not extend this scope. Hashes cover only captured document and cited-source inputs, not all documentation or factual correctness.';
 
 const MAX_CLAIMS = 80;
 const MAX_EVIDENCE_FILE_BYTES = 1024 * 1024;
@@ -136,7 +147,7 @@ export function citedSources(text, limit = MAX_CITED_SOURCES) {
   const paths = [];
   for (const match of String(text || '').slice(0, 32768).matchAll(/`([^`\n]+)`|([^\s`]+)/g)) {
     const candidate = match[1] || match[2].replace(/^[(["']+|[)\],;.!"']+$/g, '');
-    if (!/(?:\.(?:ts|tsx|js|mjs|cjs|jsx|py|go|rs|java|kt|rb|php|sql|yaml|yml|json)|(?:^|\/)\.env(?:\.[\w.-]+)?)(?::\d+(?:-\d+)?)?$/.test(candidate)) continue;
+    if (!CITED_PATH_RE.test(candidate)) continue;
     if (!paths.includes(candidate)) paths.push(candidate);
     if (paths.length >= limit) break;
   }
@@ -195,6 +206,8 @@ export function evidenceDocs(projectDir, config = {}) {
         if (docs.length >= MAX_EVIDENCE_FILES) break;
         if (entry.isSymbolicLink() || privateSegment(entry.name)) continue;
         const path = `${rel}/${entry.name}`;
+        // A backup-named document, an archive folder and a nested checkout are not canonical documents (specs/100-file-kinds D6).
+        if (fileKind(path, config, { asDirectory: entry.isDirectory(), root: projectDir, kinds: ['backup', 'nested-checkout'] }).kind !== 'own') continue;
         if (entry.isDirectory() && !entry.name.startsWith('.')) walk(path);
         else if (entry.isFile() && /\.md$/i.test(entry.name)) docs.push(path);
       }
@@ -212,7 +225,25 @@ export function evidenceDocs(projectDir, config = {}) {
 function claimSourceDocs(projectDir, read, config) {
   // The legacy matcher reads its file itself; never call it for an unsafe file.
   const isIgnored = read('.docguardignore').content === null ? () => false : loadIgnorePatterns(projectDir);
-  return [...evidenceDocs(projectDir, config), 'README.md', 'AGENTS.md'].filter(doc => !isIgnored(doc));
+  // docguard.agent-instruction-role#FR-002: the role's root-level documents.
+  return [...new Set([...evidenceDocs(projectDir, config), 'README.md', ...rootAgentDocs(projectDir, config)])].filter(doc => !isIgnored(doc));
+}
+
+const SHELL_FENCE = /^(?:bash|sh|shell|zsh|console|terminal|shell-session|bash-session)$/i;
+
+/**
+ * The trailing `# comment` of a shell line (outside quotes), or null.
+ * @implements docguard.documented-quantities#FR-001
+ */
+export function shellComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (quote) { if (ch === quote && line[i - 1] !== '\\') quote = null; continue; }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === '#' && (i === 0 || /\s/.test(line[i - 1]))) return line.slice(i + 1).trim();
+  }
+  return null;
 }
 
 /** True if a line is inside a fenced code block (toggled by the caller). */
@@ -231,6 +262,25 @@ function findCitedCode(lines, idx) {
 }
 
 /**
+ * The documents the claim extractor does not read because of their language
+ * (spec 104 FR-022): its units and nouns after a number (`seconds`, `tables`) and
+ * its enum-context words are English, so a document in another language is
+ * listed with the cause `language-not-supported` instead of passing silently. An
+ * agent-instruction file is read as before and never listed (Decision 6). Empty
+ * without `docs.language`.
+ * @returns {Array<object>} entries of `unreadEntry`
+ */
+export function claimDocumentsNotSupported(projectDir, config = {}, read = createEvidenceReader(projectDir)) {
+  if (!config?.docs?.language) return [];
+  const out = [];
+  for (const doc of claimSourceDocs(projectDir, read, config)) {
+    const language = nonEnglishDocument(config, doc);
+    if (language && read(doc).content !== null) out.push(unreadEntry(doc, language, 'documented counts, limits and lists'));
+  }
+  return out;
+}
+
+/**
  * Extract semantic claims from a project's canonical docs.
  * @returns {Array<{ doc, line, section, kind, subkind, value, unit, text, citedCode }>}
  */
@@ -239,16 +289,31 @@ export function extractSemanticClaims(projectDir, config = {}, read = createEvid
   const seen = new Set();
 
   for (const doc of claimSourceDocs(projectDir, read, config)) {
+    // spec 104 FR-022: the rules read English; the document is listed by `claimDocumentsNotSupported`.
+    if (nonEnglishDocument(config, doc)) continue;
     const { content } = read(doc);
     if (content === null) continue;
     const lines = content.split('\n');
     let section = '';
     let inFence = false;
+    let shellFence = false;
 
     for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (/^\s*```/.test(line)) { inFence = !inFence; continue; }
-      if (inFence) continue; // numbers in code samples are examples, not claims
+      let line = lines[i];
+      const fence = /^\s*```\s*([\w-]*)/.exec(line);
+      if (fence) {
+        inFence = !inFence;
+        shellFence = inFence && SHELL_FENCE.test(fence[1]);
+        continue;
+      }
+      if (inFence) {
+        // Numbers in code samples are examples, not claims, except a shell fence's trailing `# comment`: in an
+        // instruction file that comment is prose about the command (docguard.documented-quantities#FR-001).
+        if (!shellFence) continue;
+        const comment = shellComment(line);
+        if (comment === null) continue;
+        line = comment;
+      }
       const h = line.match(/^#{1,6}\s+(.*)$/);
       if (h) { section = h[1].trim(); continue; }
 

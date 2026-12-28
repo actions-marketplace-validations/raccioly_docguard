@@ -33,7 +33,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0 # Full git history for freshness validator
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node-version }}
 
@@ -95,7 +95,7 @@ jobs:
       # (see the header of tools/suite-runtime-budget.mjs).
       - name: Upload test TAP
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-tap-node-${{ matrix.node-version }}
           path: /tmp/test-output.txt
@@ -117,7 +117,7 @@ jobs:
 
       - name: Upload guard findings
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: docguard-report-node-${{ matrix.node-version }}
           path: ${{ env.DOCGUARD_REPORT }}
@@ -139,8 +139,29 @@ jobs:
         run: node cli/docguard.mjs diagnose
 
       # ── v0.33 surfaces — dogfood every new command shape ──
+      # Recipe 4b on this repository: `policy` needs CI history to recommend a
+      # promotion (specs/083 SC-003), and a runner starts with none. Every run
+      # restores main's history; only a push to main, on one Node version, saves
+      # it, so pull requests never write a cache that main reads.
+      - name: Restore CI history
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .docguard/history.jsonl
+          key: docguard-history-${{ github.run_id }}
+          restore-keys: docguard-history-
+
       - name: CI gate (self, records history)
         run: node cli/docguard.mjs ci || [ $? -eq 2 ]
+
+      - name: Promotion evidence from the history
+        run: node cli/docguard.mjs policy
+
+      - name: Save CI history
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && matrix.node-version == 22
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .docguard/history.jsonl
+          key: docguard-history-${{ github.run_id }}
 
       - name: Score trend (reads history from the ci step)
         run: node cli/docguard.mjs score --trend
@@ -165,7 +186,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p /tmp/docguard-baseline && cd /tmp/docguard-baseline
-          printf '{"projectName":"bl-ci","profile":"standard"}' > .docguard.json
+          printf '{"projectName":"bl-ci","profile":"standard","enforcement":"standard"}' > .docguard.json
           mkdir -p docs-canonical && echo "# Architecture" > docs-canonical/ARCHITECTURE.md
           node "$GITHUB_WORKSPACE/cli/docguard.mjs" guard --update-baseline
           node "$GITHUB_WORKSPACE/cli/docguard.mjs" guard   # must exit 0 now
@@ -183,9 +204,11 @@ jobs:
           mkdir -p /tmp/docguard-test
           node cli/docguard.mjs init --dir /tmp/docguard-test --force
 
-      - name: Guard after init (exit 2 = warnings OK for empty projects)
+      - name: Guard after init (exit 2 = warnings, exit 4 = strict lists what an empty project has not examined)
         run: |
-          node cli/docguard.mjs guard --dir /tmp/docguard-test || [ $? -eq 2 ]
+          status=0
+          node cli/docguard.mjs guard --dir /tmp/docguard-test || status=$?
+          [ "$status" -eq 0 ] || [ "$status" -eq 2 ] || [ "$status" -eq 4 ]
 
       - name: Generate in empty dir
         run: |
@@ -218,7 +241,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0 # Full git history for freshness validator
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -255,8 +278,20 @@ jobs:
             exit 1
           fi
 
+      # The same single run also proves the suite removes every temporary directory it
+      # creates (specs/098-test-temp-dirs): TMPDIR points at an empty folder for the run,
+      # and the step after it fails if anything is left there. One run of the suite, not two.
+      - name: Point TMPDIR at an empty folder
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/suite-tmp"
+          echo "TMPDIR=$RUNNER_TEMP/suite-tmp" >> "$GITHUB_ENV"
+
       - name: Run tests under the hostile config
         run: npm test
+
+      - name: The suite left no temporary directory behind
+        run: node tools/check-temp-leaks.mjs --check "$RUNNER_TEMP/suite-tmp"
 
   # ── Spec-first gate (Constitution X, specs/015-spec-first-gate) ──
   # A change to cli/ must name its governing spec or declare
@@ -272,7 +307,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0 # merge-base needs the base branch history
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
 
@@ -305,7 +340,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0 # the base commit must be available for a worktree
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
 
@@ -349,7 +384,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
 
@@ -363,9 +398,48 @@ jobs:
 
       # The opt-in tier with the real vetted artifacts: hashes, staging,
       # golden spans and formatting stability (FR-009), and volatile lines
-      # (docguard.volatile-anchor-lines).
+      # (docguard.volatile-anchor-lines), and C and C++ names, initializers and
+      # the REF003 precision corpus (docguard.native-declarations), and the
+      # macros the C and C++ reader ignores (docguard.ignore-macros).
       - name: Tree-sitter tier with the vetted artifacts
-        run: node --test tests/requirement-anchors-treesitter.test.mjs tests/anchor-oracle.test.mjs tests/volatile-anchor-lines.test.mjs
+        run: node --test tests/requirement-anchors-treesitter.test.mjs tests/anchor-oracle.test.mjs tests/volatile-anchor-lines.test.mjs tests/native-declarations.test.mjs tests/ignore-macros.test.mjs
+
+  # ── AWS AI-DLC plugin (specs/090-aidlc-plugin) ──
+  # Validates extensions/aidlc/docguard with AI-DLC's own validator and builds
+  # its Claude Code projection. The installer is pinned to one release and to
+  # its SHA-256; it verifies its own downloads by checksum (and attestation
+  # when gh is present). Read-only: nothing is published.
+  # @implements docguard.aidlc-plugin#FR-005
+  aidlc-plugin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      AIDLC_VERSION: 2.12.0
+      AIDLC_INSTALLER_SHA256: 4d313bd70b3705e49cb94042c3d172d8641b0b16dab3fa9f6a65b1f647e137cc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install AI-DLC (pinned, checksum-verified)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/aidlc-install.sh" "https://github.com/awslabs/aidlc-workflows/releases/download/v${AIDLC_VERSION}/install.sh"
+          echo "${AIDLC_INSTALLER_SHA256}  $RUNNER_TEMP/aidlc-install.sh" | sha256sum -c -
+          sh "$RUNNER_TEMP/aidlc-install.sh" --version "$AIDLC_VERSION"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Validate and build the plugin
+        run: |
+          project="$RUNNER_TEMP/aidlc-project"
+          mkdir -p "$project" && git -C "$project" init -q
+          (cd "$project" && aidlc config --harness claude)
+          # validate resolves its project from the working directory; build takes AIDLC_PROJECT_DIR.
+          (cd "$project" && aidlc engine plugin validate "$GITHUB_WORKSPACE/extensions/aidlc/docguard")
+          cd extensions/aidlc/docguard
+          AIDLC_PROJECT_DIR="$project" aidlc engine plugin build claude "$RUNNER_TEMP/docguard-aidlc"
+          test -f "$RUNNER_TEMP/docguard-aidlc/.claude-plugin/marketplace.json"
 
   # ── npm publish dry-run on tags ──
   publish-check:
@@ -376,7 +450,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
           registry-url: 'https://registry.npmjs.org'

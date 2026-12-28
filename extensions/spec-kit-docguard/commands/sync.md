@@ -15,7 +15,7 @@ When a code section changes, the prose sections in that doc are flagged for agen
 ## Running DocGuard
 
 Run `docguard` from PATH when it is installed. Otherwise run
-`npx --yes docguard-cli@0.45.1`, the release these instructions ship with, in its
+`npx --yes docguard-cli@0.55.0`, the release these instructions ship with, in its
 place. Every `docguard …` command below means one of the two.
 
 ## User Input
@@ -50,7 +50,7 @@ docguard guard
 
 ## Flags
 
-- `--since <ref>` — also report which code files changed since this git ref (context for prose updates).
+- `--since <ref>` — refresh only the sections whose source files changed since this git ref; the others are listed as skipped.
 - `--write` — apply the mechanical refreshes. Default is a dry-run preview.
 - `--force` — sync unmarked default-path docs. It never bypasses mapped-document section ownership.
 - `--format json` — machine-readable output (`updates`, `reviews`, `skipped`).

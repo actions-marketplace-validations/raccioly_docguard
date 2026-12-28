@@ -4,11 +4,12 @@
  * @req docguard.language-repository-coverage#FR-011
  * @req docguard.language-repository-coverage#SC-003
  */
+import { makeTempDir } from './helpers/temp-dir.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, readFileSync, existsSync, rmSync, symlinkSync } from 'node:fs';
+import { readdirSync, readFileSync, existsSync, rmSync, symlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+
 import { spawnSync } from 'node:child_process';
 import { safeWrite } from '../cli/writers/generate-io.mjs';
 import { loadConfig } from '../cli/config.mjs';
@@ -35,7 +36,7 @@ const docs = {
 const validatorNames = 'structure docsSync drift changelog testSpec environment security architecture freshness traceability docsDiff apiSurface metadataSync docsCoverage docQuality todoTracking schemaSync specKit crossReference generatedStaleness surfaceSync diffSuspicion referenceExistence apiDocSmells canonicalSync metricsConsistency'.split(' ');
 
 function temp(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'docguard-role-map-'));
+  const dir = makeTempDir('docguard-role-map-');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
@@ -55,7 +56,7 @@ function fixture(t, { mapped = true, missingRole, missingEnv = false, missingApi
   const dir = temp(t);
   const paths = mapped ? roles : DOC_ROLES;
   const raw = {
-    projectName: 'role-fixture', projectType: 'api', diskCache: false,
+    projectName: 'role-fixture', projectType: 'api', diskCache: false, enforcement: 'standard',
     sourceRoot: 'src', projectTypeConfig: { needsEnvVars: true, needsEnvExample: false, needsDatabase: true },
     requiredFiles: { canonical: Object.values(DOC_ROLES), agentFile: ['AGENTS.md'], changelog: 'CHANGELOG.md', driftLog: 'DRIFT-LOG.md' },
     documentTypes: Object.fromEntries(Object.values(DOC_ROLES).map(path => [path, { required: true, category: 'canonical' }])),
@@ -74,6 +75,8 @@ function fixture(t, { mapped = true, missingRole, missingEnv = false, missingApi
   safeWrite(join(dir, 'AGENTS.md'), '# Instructions\nRead the project documentation.\n');
   safeWrite(join(dir, 'CHANGELOG.md'), '# Changelog\n## [Unreleased]\n### Added\n- Initial service.\n');
   safeWrite(join(dir, 'DRIFT-LOG.md'), '# Drift log\nNo deviations.\n');
+  // A project glossary, so the Glossary validator (spec 105) has nothing to advise.
+  safeWrite(join(dir, 'docs/GLOSSARY.md'), '# Glossary\n\n| Use | Avoid | Meaning |\n|---|---|---|\n| item | | One record the service stores. |\n');
   safeWrite(join(dir, '.gitignore'), '.env\n');
   safeWrite(join(dir, 'src/routes.js'), 'export const region = process.env.SERVICE_REGION;\napp.get("/api/items", handler);\n' + (missingApi ? 'app.post("/api/items", handler);\n' : ''));
   safeWrite(join(dir, 'openapi.yaml'), 'openapi: 3.0.3\ninfo:\n  title: Item API\n  version: 1.0.0\npaths:\n  /api/items:\n    get:\n      summary: List items\n' + (missingApi ? '    post:\n      summary: Create item\n' : ''));

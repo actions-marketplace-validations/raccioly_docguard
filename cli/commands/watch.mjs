@@ -19,12 +19,12 @@ import { c } from '../shared.mjs';
 import { runGuardInternal } from './guard.mjs';
 import { clearMemoryPlanCache } from '../scanners/memory-plan.mjs';
 import { buildIgnoreFilter, loadDocguardIgnore, DEFAULT_IGNORE_DIRS, relPosix } from '../shared-ignore.mjs';
+import { holdsOwnGit } from '../shared-file-kind.mjs';
+import { codeExtensions } from '../shared-languages.mjs';
 
 const DEBOUNCE_MS = 500;
-const WATCH_EXTS = new Set([
-  '.md', '.json', '.mjs', '.cjs', '.js', '.ts', '.tsx', '.jsx', '.mts', '.cts', '.py',
-  '.java', '.go', '.rs', '.rb', '.php', '.yaml', '.yml', '.toml',
-]);
+// One language list for every scanner (specs/107-language-registry): code plus documents and config.
+const WATCH_EXTS = codeExtensions(['.md', '.json', '.yaml', '.yml', '.toml']);
 
 export function runWatch(projectDir, config, flags = {}, runtime = {}) {
   const watch = runtime.watch || fsWatch;
@@ -184,7 +184,7 @@ function collectWatchDirs(rootDir, skip, onError) {
       const full = resolve(dir, entry.name);
       if (skip(relPosix(rootDir, full)) || entry.isSymbolicLink()) continue;
       try {
-        if (lstatSync(full).isDirectory()) walk(full);
+        if (lstatSync(full).isDirectory() && !holdsOwnGit(full)) walk(full); // a nested checkout is another project's
       } catch (err) {
         if (err.code !== 'ENOENT') onError(err, full);
       }

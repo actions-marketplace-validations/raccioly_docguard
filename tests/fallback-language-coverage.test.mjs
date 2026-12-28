@@ -24,12 +24,13 @@
  * @req docguard.fallback-language-coverage#SC-002
  * @req docguard.fallback-language-coverage#SC-003
  */
+import { makeTempDir } from './helpers/temp-dir.mjs';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { tmpdir } from 'node:os';
+
 import { grepEnvUsage, summarizeTiers, tierApplicability, tierFor } from '../cli/shared-source.mjs';
 import { isNonProductDir, isNonProductPath } from '../cli/shared-ignore.mjs';
 import { findRouteFiles, scanRoutesDeep } from '../cli/scanners/routes.mjs';
@@ -46,7 +47,7 @@ const CLI = resolve('cli/docguard.mjs');
 const NO_SPEC = { openapi: { found: false } };
 
 function project(t, files) {
-  const dir = mkdtempSync(join(tmpdir(), 'docguard-043-'));
+  const dir = makeTempDir('docguard-043-');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   for (const [path, body] of Object.entries(files)) {
     mkdirSync(dirname(join(dir, path)), { recursive: true });
@@ -227,21 +228,22 @@ describe('env reads in every supported language (FR-003)', () => {
 });
 
 describe('a language with no env patterns is partial, never a pass (FR-004)', () => {
-  const swift = () => ({ ...DOCS, 'src/App.swift': 'let k = ProcessInfo.processInfo.environment["SWIFT_KEY"]\n', 'src/main.go': 'package main\n' });
+  // Swift gained an env pattern in specs/117-field-report-740-741; Dart has none yet.
+  const swift = () => ({ ...DOCS, 'src/app.dart': "final k = Platform.environment['DART_KEY'];\n", 'src/main.go': 'package main\n' });
 
   it('Environment names the language and the count', t => {
     const dir = project(t, swift());
     const result = validateEnvironment(dir, {});
     assert.equal(result.applicability?.status, 'partial');
-    assert.match(result.applicability.reason, /1 Swift file/);
-    assert.deepEqual(grepEnvUsage(dir, {}).unscanned, [{ language: 'Swift', files: 1 }]);
+    assert.match(result.applicability.reason, /1 Dart file/);
+    assert.deepEqual(grepEnvUsage(dir, {}).unscanned, [{ language: 'Dart', files: 1 }]);
   });
 
   it('diff prints the same limitation, and its JSON carries it', t => {
     const dir = project(t, swift());
     const env = JSON.parse(run(dir, ['diff', '--format', 'json'])).find(r => r.title === 'Environment Variables');
-    assert.match(env.limitation, /Swift/);
-    assert.match(run(dir, ['diff']), /Swift/);
+    assert.match(env.limitation, /Dart/);
+    assert.match(run(dir, ['diff']), /Dart/);
   });
 
   it('a project whose languages all have patterns stays checked', t => {
@@ -403,19 +405,19 @@ describe('a detected framework with no route is not a pass (FR-009)', () => {
 });
 
 describe('unanalysed languages are named, not blamed (FR-010)', () => {
-  it('a Go and Java project: the symbol map and module graph say the language is not analysed', t => {
+  it('a Go and Java project: the symbol map and module graph say the language is not analyzed', t => {
     const dir = project(t, { ...goProject(), 'svc/App.java': 'class App {}\n' });
     clearImportGraphCache();
     const map = buildSymbolMap(dir, {}).text;
     assert.doesNotMatch(map, /No import edges were found/);
     assert.doesNotMatch(map, /_No ranked source files\._/);
-    assert.match(map, /not analysed/);
+    assert.match(map, /not analyzed/);
     assert.match(map, /1 Go file/);
     assert.match(map, /1 Java file/);
 
     const graph = renderModuleGraph(buildImportGraph(dir, {}), {});
     assert.doesNotMatch(graph.body, /_No source modules found for the module graph\._/);
-    assert.match(graph.body, /not analysed/);
+    assert.match(graph.body, /not analyzed/);
     assert.match(graph.body, /Go/);
   });
 
@@ -429,10 +431,10 @@ describe('unanalysed languages are named, not blamed (FR-010)', () => {
     clearImportGraphCache();
     const map = buildSymbolMap(dir, {}).text;
     assert.match(map, /- `src\/b\.mjs`: b/);
-    assert.match(map, /_Not analysed: 1 Go file \(the import graph reads JS\/TS and Python only\)\._/);
+    assert.match(map, /_Not analyzed: 1 Go file \(the import graph reads JS\/TS and Python only\)\._/);
     const graph = renderModuleGraph(buildImportGraph(dir, {}), {});
     assert.match(graph.body, /```mermaid/);
-    assert.match(graph.body, /1 Go file is not analysed/);
+    assert.match(graph.body, /1 Go file is not analyzed/);
     assert.equal(graph.completeness, 'complete', 'a code-dependent gap is captioned, not partial');
   });
 });
@@ -478,7 +480,7 @@ describe('a project shaped like this repository is unchanged (SC-003)', () => {
     assert.equal(validateEnvironment(dir, config).applicability, undefined);
     clearImportGraphCache();
     const graph = renderModuleGraph(buildImportGraph(dir, config), config);
-    assert.doesNotMatch(graph.body, /not analysed/);
+    assert.doesNotMatch(graph.body, /not analyzed/);
     assert.equal(graph.body, '```mermaid\ngraph LR\n  m_cli["cli"]\n  m_cli_lib["cli/lib"]\n  m_cli --> m_cli_lib\n```');
   });
 });

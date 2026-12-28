@@ -1,10 +1,23 @@
 import { compactGuardResult } from '../shared-guard-json.mjs';
-import { describeCheckCoverage, summarizeCheckCoverage } from '../validator-coverage.mjs';
+import { openRunContext, closeRunContext } from '../run-context.mjs';
+import { NATIVE_LANGUAGES, NATIVE_READER_SETTING, nativeLanguageFor, nativeReaderLanguages } from '../scanners/native-names.mjs';
+import { isSpecArtifact, specRootConfig, specRoots } from '../shared-spec-roots.mjs';
+import { agentInstructionDocs } from '../shared-agent-instructions.mjs';
+import { fileKind, FILE_KINDS } from '../shared-file-kind.mjs';
+import { readSpecRegistry } from '../scanners/spec-registry.mjs';
+import { evidenceHubs, HUB_THRESHOLD } from '../scanners/stale-completions.mjs';
+import { describeCheckCoverage, summarizeCheckCoverage, deriveVerdict, summarizeVerdicts } from '../validator-coverage.mjs';
+import { VALIDATOR_REGISTRY, ALL_VALIDATOR_KEYS, CHANGED_ONLY_VALIDATORS } from '../validator-registry.mjs';
+import { openObservations, closeObservations } from '../observations.mjs';
+import { requiredCheckStatus } from '../required-checks.mjs';
+import { listValidatorMarkers } from '../validator-markers.mjs';
+import { resolveEnforcement, buildStrictReport, adoptLines, couldNotReadLines, strictSummaryLines, strictFindingContext, modeLine, guardExitDecision, guardBlockedBy } from '../enforcement.mjs';
 import { applyDocRoles } from '../shared-doc-roles.mjs';
 /**
  * @implements docguard.evidence-scoped-verification#FR-010 {scope=file}
  * @implements docguard.output-ux#FR-001 {scope=file}
  * @implements docguard.output-ux#FR-008 {scope=file}
+ * @implements docguard.file-kinds#FR-014 {scope=file}
  * Guard Command — Validate project against its canonical documentation
  * Runs all enabled validators and reports results.
  *
@@ -14,19 +27,22 @@ import { applyDocRoles } from '../shared-doc-roles.mjs';
  */
 
 import { c, resolveSeverity, resolveFindingEnforcement, loadIgnorePatterns, resolveDocDirs } from '../shared.mjs';
-import { walkFiles, buildIgnoreFilter } from '../shared-ignore.mjs';
-import { CODES, mkFinding, resultFromFindings } from '../findings.mjs';
+import { walkFiles, buildIgnoreFilter, normalizeIgnoreConfig, relPosix, shouldIgnore } from '../shared-ignore.mjs';
+import { ABSENCE_CLAIM_CODES, CODES, mkFinding, resultFromFindings } from '../findings.mjs';
 import { loadValidatorSuppressions } from '../validator-markers.mjs';
 import { detectAgentMode, isSpecKitInitialized } from '../ensure-skills.mjs';
 import { readAgentSurface, agentCommand, commandHint } from '../agent-surface.mjs';
 import { findConstitution } from '../scanners/speckit.mjs';
 import { checkUpgradeStatus } from './upgrade.mjs';
-import { changedFilesSince, isGitRepo } from '../shared-git.mjs';
-import { extractSemanticClaims } from '../scanners/semantic-claims.mjs';
+import { changedFilesSince, hasPendingTrackedChanges, isGitRepo, listTrackedFiles, workingTreeChangedFiles } from '../shared-git.mjs';
+import { claimDocumentsNotSupported, extractSemanticClaims } from '../scanners/semantic-claims.mjs';
 import { toSarif } from '../writers/sarif.mjs';
 import { toJUnit } from '../writers/junit.mjs';
-import { loadBaseline, saveBaseline, fingerprintFinding, legacyFingerprint, baselineAgeDays, BASELINE_FILE } from '../writers/baseline.mjs';
-import { precisionEvidenceBlock } from '../precision-evidence.mjs';
+import { loadBaseline, saveBaseline, fingerprintFinding, legacyFingerprint, baselineAgeDays } from '../writers/baseline.mjs';
+import { findDuplicateStateFiles, resolveStatePath } from '../shared-state-paths.mjs';
+import { backupDocuments } from '../shared-backup-documents.mjs';
+import { collapseMirrorFindings, identicalClusters, MIRROR_DRIFT_CODES, mirrorDrift } from '../shared-mirrors.mjs';
+import { precisionEvidenceBlock, deriveGatingSet } from '../precision-evidence.mjs';
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { resolve as resolvePath, relative as relativePath } from 'node:path';
 import { fileURLToPath as fp } from 'node:url';
@@ -143,7 +159,7 @@ import { validateEnvironment } from '../validators/environment.mjs';
 import { validateSecurity } from '../validators/security.mjs';
 import { validateDocsSync } from '../validators/docs-sync.mjs';
 import { validateArchitecture } from '../validators/architecture.mjs';
-import { validateFreshness } from '../validators/freshness.mjs';
+import { validateFreshness, freshnessContract } from '../validators/freshness.mjs';
 import { validateTraceability } from '../validators/traceability.mjs';
 import { validateDocsDiff } from '../validators/docs-diff.mjs';
 import { validateApiSurface } from '../validators/api-surface.mjs';
@@ -164,6 +180,10 @@ import { validateReferenceExistence } from '../validators/reference-existence.mj
 import { validateApiDocSmells } from '../validators/api-doc-smells.mjs';
 import { validateDocumentLifecycle } from '../validators/document-lifecycle.mjs';
 import { validateSuppressions } from '../validators/suppressions.mjs';
+import { validateDecisionRecords } from '../validators/decision-records.mjs';
+import { validateAidlc } from '../validators/aidlc.mjs';
+import { validateGlossary } from '../validators/glossary.mjs';
+import { validateCodeComments } from '../validators/code-comments.mjs';
 import { validateSpecRegistry } from '../validators/spec-registry.mjs';
 import { validateDocDependency } from '../validators/doc-dependency.mjs';
 import { validateRequirementAnchors } from '../validators/requirement-anchors.mjs';
@@ -172,6 +192,48 @@ import { validateDocOwnership } from '../validators/doc-ownership.mjs';
 import { validateEvidence } from '../validators/evidence.mjs';
 import { coverSemanticClaims } from '../evidence/evaluate.mjs';
 import { footerHint } from '../release-age.mjs';
+import { scansForSecrets } from '../validators/security.mjs';
+import { readsRequirementTags } from '../scanners/requirement-evidence.mjs';
+import { languageFor } from '../shared-languages.mjs';
+
+/**
+ * Files in a language DocGuard recognizes that some check does not read, grouped by language
+ * (docguard.analysis-disclosure#FR-002). Each capability is the consumer's own predicate, so the
+ * list cannot drift from what the checks do: `secrets` is the secret scan, `traceability` the
+ * requirement-tag scan. Visibility only: it never changes a finding or the exit code.
+ * @implements docguard.analysis-disclosure#FR-002
+ * @implements docguard.field-report-740-741#FR-009
+ * @implements docguard.native-declarations#FR-006
+ * @returns {{ language: string, name: string, files: number, missing: string[], example: string }[]}
+ */
+export function computeUnanalyzed(projectDir, config = {}) {
+  // docguard.field-report-740-741#FR-009: `declarations` names the code languages whose declarations DocGuard does not
+  // read, so documented symbols, entities and values in them are not verified (an empty result is not a clean one).
+  // docguard.native-declarations#FR-006: C and C++ declarations are read only when the opt-in tree-sitter tier is
+  // configured with their grammar, so this follows the project's config, not the registry.
+  const native = nativeReaderLanguages(projectDir, config);
+  const CAPS = {
+    secrets: scansForSecrets, traceability: readsRequirementTags,
+    declarations: rel => languageFor(rel)?.structure === true || Boolean(nativeLanguageFor(rel, native)),
+  };
+  const RELEVANT = { code: ['secrets', 'traceability', 'declarations'], dsl: ['secrets', 'traceability'], flow: ['secrets', 'traceability'], config: ['secrets'], markup: ['secrets'], metadata: ['secrets'] };
+  const byLang = new Map();
+  walkFiles(projectDir, (full) => {
+    const rel = relPosix(projectDir, full);
+    const lang = languageFor(rel);
+    const relevant = lang && RELEVANT[lang.kind];
+    if (!relevant || shouldIgnore(rel, config)) return;
+    const missing = relevant.filter(cap => !CAPS[cap](rel));
+    if (missing.length === 0) return;
+    const entry = byLang.get(lang.id) || {
+      language: lang.id, name: lang.name, files: 0, missing, example: rel,
+      ...(NATIVE_LANGUAGES.includes(lang.id) && missing.includes('declarations') ? { enable: `configure the tree-sitter tier (${NATIVE_READER_SETTING}) to read ${lang.name} declarations` } : {}),
+    };
+    entry.files++;
+    byLang.set(lang.id, entry);
+  }, { config, root: projectDir, skipKinds: ['fixture', 'vendored', 'generated', 'backup', 'template'] });
+  return [...byLang.values()].sort((a, b) => a.language.localeCompare(b.language));
+}
 
 /**
  * Internal guard — returns structured data, no console output, no process.exit.
@@ -209,6 +271,22 @@ export function classifyResult(result) {
   return { status, quality };
 }
 
+/** How many FRS002 lines guard's text output shows per run (T028b); JSON keeps every one. */
+export const FRS002_SHOWN = 3;
+
+/**
+ * FRS002 findings, most stale first: measured staleness evidence (the largest
+ * share of a referenced file added since the review, spec 095) first, then the
+ * repository-wide commit count the message states, then the location.
+ * @implements docguard.strict-by-default#FR-014
+ */
+export function rankFrs002(items) {
+  const share = i => Math.max(0, ...((i.staleness?.references || []).map(r => Number(r.share) || 0)));
+  const commits = i => Number((String(i.message || '').match(/(\d+) code commits since/) || [])[1]) || 0;
+  const where = i => String(typeof i.location === 'string' ? i.location : i.location?.file || '');
+  return [...items].sort((a, b) => share(b) - share(a) || commits(b) - commits(a) || where(a).localeCompare(where(b)));
+}
+
 /**
  * v0.27: the list of issues to render for a validator. Prefers structured
  * findings (code + confidence + suggestion) when present; otherwise maps the
@@ -229,6 +307,9 @@ function renderableItems(v) {
       // nothing while the summary counts said escalations existed.
       disposition: f.disposition,
       suggestion: f.suggestion,
+      location: f.location,
+      staleness: f.staleness,
+      mirrors: f.mirrors,
     }));
   }
   return [
@@ -285,6 +366,19 @@ function collectMarkdown(projectDir) {
  *   ignored      — matched by .docguardignore
  *   unclassified — under NO tier; drift here is invisible (the Gap-1 trap)
  */
+/** Agent-instruction documents with FRS006 or FRS007, for the top line and JSON (spec 095 FR-011). */
+export function staleInstructionsOf(findings) {
+  const byDoc = new Map();
+  for (const f of findings || []) {
+    if (f.code !== 'FRS006' && f.code !== 'FRS007') continue;
+    const doc = String(f.location || '').replace(/:\d+$/, '');
+    if (!doc) continue;
+    if (!byDoc.has(doc)) byDoc.set(doc, new Set());
+    byDoc.get(doc).add(f.code);
+  }
+  return [...byDoc].map(([doc, codes]) => ({ doc, codes: [...codes].sort() })).sort((a, b) => a.doc.localeCompare(b.doc));
+}
+
 function computeDocCoverage(projectDir, config) {
   const fileIgnored = loadIgnorePatterns(projectDir);
   const configIgnored = buildIgnoreFilter(config.ignore || []);
@@ -299,6 +393,9 @@ function computeDocCoverage(projectDir, config) {
   // each tracked file. Keep individual check coverage separate.
   const docHomePrefixes = resolveDocDirs(projectDir, config).map(d => d.replace(/\/?$/, '/'));
   const all = collectMarkdown(projectDir);
+  // docguard.spec-roots#FR-004: a Markdown file in a feature folder of a spec root (top-level specs/ by default).
+  const featureRoots = specRootConfig(config).configured ? specRoots(projectDir, config) : null;
+  const specFeatureDoc = rel => (featureRoots ? isSpecArtifact(rel, projectDir, config, featureRoots) : SPEC_KIT_FEATURE_DOC_RE.test(rel));
   // The walker skips dot directories; the constitution usually lives in one.
   const constitution = findConstitution(projectDir);
   if (constitution && !all.includes(constitution.rel)) all.push(constitution.rel);
@@ -307,35 +404,142 @@ function computeDocCoverage(projectDir, config) {
   for (const rel of all) {
     if (isIgnored(rel) || DOCGUARD_OWN_DOC_RE.test(rel)) { ignored++; continue; }
     if (canonical.has(rel)) { canonicalCount++; continue; }
-    if (SPEC_KIT_FEATURE_DOC_RE.test(rel) || rel === constitution?.rel) { specKit++; continue; }
+    if (specFeatureDoc(rel) || rel === constitution?.rel) { specKit++; continue; }
     const inHome = docHomePrefixes.some(h => rel.startsWith(h));
     const atRoot = !rel.includes('/');
     if (inHome || atRoot || known.has(rel)) { tracked++; continue; }
     unclassified.push(rel);
   }
-  return { discovered: all.length, canonical: canonicalCount, specKit, tracked, ignored, unclassified };
+  // docguard.agent-instruction-role#FR-011: an exemption is visible — every
+  // instruction file treated as vendored is counted and listed with its reason.
+  let vendoredInstructions = [];
+  try {
+    vendoredInstructions = agentInstructionDocs(projectDir, config).docs.filter(d => d.vendored)
+      .map(d => ({ path: d.path, source: d.vendored.source, reason: d.vendored.reason }));
+  } catch { vendoredInstructions = []; }
+  return { discovered: all.length, canonical: canonicalCount, specKit, tracked, ignored, unclassified, vendoredInstructions };
+}
+
+/** Most paths listed per kind in `files.kinds.excluded`. */
+export const MAX_EXCLUDED_PER_KIND = 20;
+
+/**
+ * Which files are the project's own and which are copies (specs/100-file-kinds
+ * FR-010). `counts` is one number per kind over the tracked files that are not
+ * ignored (a kind with no files is absent). `excluded` lists, per non-`own`
+ * kind, the files left out of a document or instruction role, so a wrongly
+ * classified governing file is visible; `excludedMore` says how many past the
+ * cap.
+ */
+export function computeFileKinds(projectDir, config) {
+  const fileIgnored = loadIgnorePatterns(projectDir);
+  const configIgnored = buildIgnoreFilter(config.ignore || []);
+  let files = listTrackedFiles(projectDir);
+  if (files === null) {
+    files = [];
+    walkFiles(projectDir, full => { files.push(relPosix(projectDir, full)); });
+  }
+  const counts = {};
+  for (const path of files) {
+    if (fileIgnored(path) || configIgnored(path)) continue;
+    const { kind } = fileKind(path, config);
+    counts[kind] = (counts[kind] || 0) + 1;
+  }
+  const ordered = Object.fromEntries(FILE_KINDS.filter(k => counts[k]).map(k => [k, counts[k]]));
+  const excluded = {};
+  const excludedMore = {};
+  for (const item of agentInstructionDocs(projectDir, config).excluded || []) {
+    const list = excluded[item.kind] || (excluded[item.kind] = []);
+    if (list.length < MAX_EXCLUDED_PER_KIND) list.push(item.path);
+    else excludedMore[item.kind] = (excludedMore[item.kind] || 0) + 1;
+  }
+  // A backup-named document or one under an archive folder of a documentation directory is read as no document
+  // (specs/100-file-kinds D6, D9, FR-013): it is listed too, so a wrongly named real document stays visible.
+  for (const { path } of backupDocuments(projectDir, config, files)) {
+    const list = excluded.backup || (excluded.backup = []);
+    if (list.length < MAX_EXCLUDED_PER_KIND) list.push(path);
+    else excludedMore.backup = (excludedMore.backup || 0) + 1;
+  }
+  return { counts: ordered, excluded, ...(Object.keys(excludedMore).length ? { excludedMore } : {}) };
+}
+
+/** Most drift entries listed in `files.mirrors.drift`. */
+export const MAX_MIRROR_DRIFT_LISTED = 50;
+
+/**
+ * Mirrors (specs/100-file-kinds FR-014, FR-015): how many groups of copies the project holds, how many sets are
+ * identical, and the pairs that differ. `drift` lists what PSR007 and PSR008 report; `renderings` counts skill
+ * pairs that differ by design and are not reported.
+ */
+export function computeFileMirrors(projectDir, config) {
+  const d = mirrorDrift(projectDir, config);
+  const drift = [
+    ...d.skills.map(x => ({ code: 'PSR007', paths: x.paths, mirrors: x.mirrors, lines: x.lines, newer: x.newer?.path || null })),
+    ...d.instructions.map(x => ({ code: 'PSR008', paths: x.paths, mirrors: x.mirrors, lines: x.lines, similarity: Math.round(x.ratio * 100) / 100, newer: x.newer?.path || null })),
+  ];
+  return {
+    groups: d.groups, identical: d.identical, renderings: d.renderings.length,
+    drift: drift.slice(0, MAX_MIRROR_DRIFT_LISTED), ...(drift.length > MAX_MIRROR_DRIFT_LISTED ? { driftMore: drift.length - MAX_MIRROR_DRIFT_LISTED } : {}),
+  };
+}
+
+/** One text line when instruction files or documents were left out as copies, or null. */
+export function excludedKindsLine(kinds) {
+  const excluded = kinds?.excluded || {};
+  const total = Object.entries(excluded).reduce((n, [kind, list]) => n + list.length + (kinds.excludedMore?.[kind] || 0), 0);
+  if (!total) return null;
+  const parts = Object.entries(excluded).map(([kind, list]) => `${kind}: ${list.slice(0, 3).join(', ')}${list.length + (kinds.excludedMore?.[kind] || 0) > 3 ? ', ...' : ''}`);
+  const noun = excluded.backup ? 'file(s)' : 'instruction file(s)';
+  return `${total} ${noun} left out of review as copies (${parts.join('; ')}); a file that governs its folder goes in fileKinds.own, the full list is files.kinds.excluded in --format json`;
 }
 
 export function runGuardInternal(projectDir, config) {
-  config = applyDocRoles(projectDir, config);
-  const validators = config.validators || {};
+  openRunContext(projectDir);
+  try {
+  config = applyDocRoles(projectDir, normalizeIgnoreConfig(config));
+  // specs/097-strict-by-default FR-001: the mode of this run and where it came from.
+  // A project with no .docguard.json has not adopted DocGuard: strict adds nothing there
+  // (US4 scenario 3), so it keeps the standard behavior and says to run `docguard init`.
+  const initialized = existsSync(resolvePath(projectDir, '.docguard.json')) || config?.enforcement !== undefined;
+  const enforcement = initialized ? resolveEnforcement(config) : { mode: 'standard', asOf: null, source: 'default' };
+  const strict = enforcement.mode === 'strict';
+  const lite = Array.isArray(config.changedFiles);
+  // FR-003 (as amended): under strict every registered validator runs. A `validators.<key>: false` entry,
+  // whether a profile or the project's own file wrote it, does not switch one off: `init` wrote most of them
+  // from a profile, so honoring them would exempt existing adopters. Each one not honored is reported on every
+  // run; a reasoned waiver or `"enforcement": "standard"` switches a validator off on purpose. The pre-commit
+  // subset keeps its own validator set.
+  let validators = config.validators || {};
+  const ignoredDisabled = [];
+  if (strict && !lite) {
+    validators = {};
+    for (const [key, value] of Object.entries(config.validators || {})) {
+      if (value !== false) validators[key] = value;
+      // Only an entry the project (or its profile) wrote is reported as not honored; a registry
+      // default of off is not a setting anyone made.
+      else if (!Array.isArray(config.validatorsWrittenOff) || config.validatorsWrittenOff.includes(key)) ignoredDisabled.push(key);
+    }
+  }
+  const gatingContext = strict ? strictFindingContext({ gating: deriveGatingSet(undefined, CLI_VERSION), enforcement, runningVersion: CLI_VERSION, config }) : null;
   const results = [];
 
-  const validatorMap = [
-    { key: 'structure', name: 'Structure', fn: () => validateStructure(projectDir, config) },
+  const validatorRunners = {
+    structure: () => validateStructure(projectDir, config),
     // docguard.output-ux#FR-008: its own key, so full and compact results can
     // tell it from Structure. Configs written for the shared `structure` key
     // keep working: `parent` supplies the switch, severity and N/A marker
     // whenever the config does not name docSections itself.
-    { key: 'docSections', parent: 'structure', name: 'Doc Sections', fn: () => validateDocSections(projectDir, config) },
-    { key: 'docsSync', name: 'Docs-Sync', fn: () => validateDocsSync(projectDir, config) },
-    { key: 'drift', name: 'Drift-Comments', fn: () => validateDrift(projectDir, config) },
-    { key: 'changelog', name: 'Changelog', fn: () => validateChangelog(projectDir, config) },
-    { key: 'testSpec', name: 'Test-Spec', fn: () => validateTestSpec(projectDir, config) },
-    { key: 'environment', name: 'Environment', fn: () => validateEnvironment(projectDir, config) },
-    { key: 'security', name: 'Security', fn: () => validateSecurity(projectDir, config) },
-    { key: 'architecture', name: 'Architecture', fn: () => validateArchitecture(projectDir, config) },
-    { key: 'freshness', name: 'Freshness', fn: () => {
+    docSections: () => validateDocSections(projectDir, config),
+    docsSync: () => validateDocsSync(projectDir, config),
+    drift: () => validateDrift(projectDir, config),
+    changelog: () => validateChangelog(projectDir, config),
+    testSpec: () => validateTestSpec(projectDir, config),
+    environment: () => validateEnvironment(projectDir, config),
+    security: () => validateSecurity(projectDir, config),
+    architecture: () => validateArchitecture(projectDir, config),
+    // docguard.ratchet-gate#FR-005: `volatile` marks a validator whose result depends on the clock or on the
+    // size of the last commit; a ratchet reports its changes without gating them.
+    freshness: () => {
       // v0.29: adapter now emits structured findings (FRS001–FRS005). The
       // validator keeps its array-of-{status, code, doc, message} contract;
       // messages describe review signals rather than asserting semantic drift.
@@ -354,109 +558,162 @@ export function runGuardInternal(projectDir, config) {
           message: r.message,
           location: r.doc || null,
           suggestion: r.suggestion || { kind: 'review', text: 'Review the document against its intended scope. A history signal does not establish which side should change.' },
+          // docguard.recorded-document-reviews#FR-006–FR-010: the evidence travels with the finding.
+          documentRole: r.documentRole, staleness: r.staleness, surface: r.surface,
         }));
       }
       const skipped = freshnessResults.filter(r => r.status === 'skip');
       const prerequisite = skipped.find(r => r.prerequisite)?.prerequisite;
-      if (prerequisite) return { ...resultFromFindings(findings, { passed, total: passed + findings.length }), applicability: prerequisite };
-      return { ...resultFromFindings(findings, { passed, total: passed + findings.length }), ...(passed + findings.length === 0 && skipped.length ? { applicability: { status: 'no-matches', reason: skipped.map(r => r.message).join('; ') } } : {}) };
-    }},
-    { key: 'traceability', name: 'Traceability', fn: () => validateTraceability(projectDir, config) },
-    { key: 'docsDiff', name: 'Docs-Diff', fn: () => validateDocsDiff(projectDir, config) },
-    { key: 'apiSurface', name: 'API-Surface', fn: () => validateApiSurface(projectDir, config) },
-    { key: 'metadataSync', name: 'Metadata-Sync', fn: () => validateMetadataSync(projectDir, config) },
-    { key: 'docsCoverage', name: 'Docs-Coverage', fn: () => validateDocsCoverage(projectDir, config) },
-    { key: 'docQuality', name: 'Doc-Quality', fn: () => validateDocQuality(projectDir, config) },
-    { key: 'todoTracking', name: 'TODO-Tracking', fn: () => validateTodoTracking(projectDir, config) },
-    { key: 'schemaSync', name: 'Schema-Sync', fn: () => validateSchemaSync(projectDir, config) },
-    { key: 'specKit', name: 'Spec-Kit', fn: () => validateSpecKitIntegration(projectDir, config) },
-    { key: 'documentLifecycle', name: 'Document-Lifecycle', fn: () => validateDocumentLifecycle(projectDir, config) },
-    { key: 'specRegistry', name: 'Spec-Registry', fn: () => validateSpecRegistry(projectDir, config) },
-    { key: 'docDependency', name: 'Doc-Dependency', fn: () => validateDocDependency(projectDir, config) },
-    { key: 'requirementAnchors', name: 'Requirement-Anchors', fn: () => validateRequirementAnchors(projectDir, config) },
-    { key: 'pathScopedRules', name: 'Path-Scoped-Rules', fn: () => validatePathScopedRules(projectDir, config) },
-    { key: 'docOwnership', name: 'Doc-Ownership', fn: () => validateDocOwnership(projectDir, config) },
-    { key: 'evidence', name: 'Evidence', fn: () => validateEvidence(projectDir, config) },
-    { key: 'crossReference', name: 'Cross-Reference', fn: () => validateCrossReferences(projectDir, config) },
-    { key: 'generatedStaleness', name: 'Generated-Staleness', fn: () => validateGeneratedStaleness(projectDir, config) },
-    { key: 'surfaceSync', name: 'Surface-Sync', fn: () => validateSurfaceSync(projectDir, config) },
+      const contract = freshnessContract(projectDir, config, { performed: passed + findings.length, found: findings.length > 0, skipped, facts: freshnessResults.facts });
+      if (prerequisite) return { ...resultFromFindings(findings, { passed, total: passed + findings.length }), applicability: prerequisite, ...contract };
+      return { ...resultFromFindings(findings, { passed, total: passed + findings.length }), ...(passed + findings.length === 0 && skipped.length ? { applicability: { status: 'no-matches', reason: skipped.map(r => r.message).join('; ') } } : {}), ...contract };
+    },
+    traceability: () => validateTraceability(projectDir, config),
+    docsDiff: () => validateDocsDiff(projectDir, config),
+    apiSurface: () => validateApiSurface(projectDir, config),
+    metadataSync: () => validateMetadataSync(projectDir, config),
+    docsCoverage: () => validateDocsCoverage(projectDir, config),
+    docQuality: () => validateDocQuality(projectDir, config),
+    todoTracking: () => validateTodoTracking(projectDir, config),
+    schemaSync: () => validateSchemaSync(projectDir, config),
+    specKit: () => validateSpecKitIntegration(projectDir, config),
+    documentLifecycle: () => validateDocumentLifecycle(projectDir, config),
+    specRegistry: () => validateSpecRegistry(projectDir, config),
+    docDependency: () => validateDocDependency(projectDir, config),
+    requirementAnchors: () => validateRequirementAnchors(projectDir, config),
+    pathScopedRules: () => validatePathScopedRules(projectDir, config),
+    docOwnership: () => validateDocOwnership(projectDir, config),
+    evidence: () => validateEvidence(projectDir, config),
+    crossReference: () => validateCrossReferences(projectDir, config),
+    generatedStaleness: () => validateGeneratedStaleness(projectDir, config),
+    surfaceSync: () => validateSurfaceSync(projectDir, config),
     // docguard.ignore-reasons#FR-005: expired, unreadable and (opt-in) reason-less .docguardignore entries.
-    { key: 'suppressions', name: 'Suppressions', fn: () => validateSuppressions(projectDir, config) },
+    suppressions: () => validateSuppressions(projectDir, config),
     // v0.31.0 — change-driven + smell detectors (all confidence:low / soft).
-    { key: 'diffSuspicion', name: 'Diff-Suspicion', fn: () => validateDiffSuspicion(projectDir, config) },
-    { key: 'referenceExistence', name: 'Reference-Existence', fn: () => validateReferenceExistence(projectDir, config) },
-    { key: 'apiDocSmells', name: 'API-Doc-Smells', fn: () => validateApiDocSmells(projectDir, config) },
-    // Metrics-Consistency runs post-loop (needs guard results)
-  ];
+    diffSuspicion: () => validateDiffSuspicion(projectDir, config),
+    referenceExistence: () => validateReferenceExistence(projectDir, config),
+    apiDocSmells: () => validateApiDocSmells(projectDir, config),
+    // docguard.decision-records: ADR status, supersession and unanswered questions (advisory).
+    decisionRecords: () => validateDecisionRecords(projectDir, config),
+    // docguard.aidlc-profile: AWS AI-DLC records stay true after the workflow (advisory).
+    aidlc: () => validateAidlc(projectDir, config),
+    // docguard.glossary-and-plain-writing: one term for one concept, from the project's own glossary.
+    glossary: () => validateGlossary(projectDir, config),
+    // docguard.code-comment-integrity: AST-verified code-comment drift and optional pointers-only policy.
+    codeComments: () => validateCodeComments(projectDir, config),
+  };
+  const validatorMap = VALIDATOR_REGISTRY
+    .filter(entry => !entry.postLoop)
+    .map(entry => ({ ...entry, fn: validatorRunners[entry.key] }));
 
   // Inline `<!-- docguard:validator <key> n/a — reason -->` markers let a
   // project declare a whole validator non-applicable, visibly and in-repo
   // (e.g. a POC marking testSpec/traceability N/A). Distinct from the config
   // `validators:{k:false}` switch: a marked validator renders as ➖ [N/A] with
   // its reason, not a silent skip. Resolve once against the full key set.
-  const allValidatorKeys = [...new Set(validatorMap.map(v => v.key)), 'canonicalSync', 'metricsConsistency'];
+  const allValidatorKeys = ALL_VALIDATOR_KEYS;
   const { suppressed: naMarkers, unknown: unknownMarkers } = loadValidatorSuppressions(projectDir, allValidatorKeys);
   const naResult = (name, key) => ({
     name, key, status: 'na', quality: null, errors: [], warnings: [], passed: 0, total: 0, durationMs: 0,
     note: naMarkers.get(key) ? `declared N/A: ${naMarkers.get(key)}` : 'declared N/A',
   });
 
-  // v0.14-Q2: per-validator timing. Cheap (one `performance.now()` pair per
-  // validator) and the data is what we'd need to optimize anything later.
-  // Exposed via --profile in the public guard.
-  for (const { key, parent, name, fn } of validatorMap) {
-    const naKey = naMarkers.has(key) ? key : parent && naMarkers.has(parent) ? parent : null;
-    if (naKey) {
-      results.push({ ...naResult(name, naKey), key, ...(parent ? { parent } : {}) });
-      continue;
-    }
-    if (validators[key] === false || (parent && validators[key] === undefined && validators[parent] === false)) {
-      results.push({ name, key, ...(parent ? { parent } : {}), status: 'skipped', quality: null, errors: [], warnings: [], passed: 0, total: 0, durationMs: 0 });
-      continue;
+  // docguard.verdict-contract#FR-005: the run-level list collects gaps a shared
+  // cache or helper records between validator brackets; each validator's own
+  // list sits on top of it while that validator runs.
+  let runGaps = [];
+  openObservations();
+  try {
+    // v0.14-Q2: per-validator timing. Cheap (one `performance.now()` pair per
+    // validator) and the data is what we'd need to optimize anything later.
+    // Exposed via --profile in the public guard.
+    for (const { key, parent, name, fn, volatile } of validatorMap) {
+      const naKey = naMarkers.has(key) ? key : parent && naMarkers.has(parent) ? parent : null;
+      if (naKey) {
+        results.push({ ...naResult(name, naKey), key, ...(parent ? { parent } : {}) });
+        continue;
+      }
+      if (validators[key] === false || (parent && validators[key] === undefined && validators[parent] === false)) {
+        results.push({ name, key, ...(parent ? { parent } : {}), status: 'skipped', quality: null, errors: [], warnings: [], passed: 0, total: 0, durationMs: 0 });
+        continue;
+      }
+
+      const start = performance.now();
+      openObservations();
+      try {
+        const result = fn();
+        const durationMs = Math.round((performance.now() - start) * 100) / 100;
+        results.push({ ...result, name, key, ...(parent ? { parent } : {}), ...(volatile ? { volatile } : {}), durationMs, ...classifyResult(result) });
+      } catch (err) {
+        const durationMs = Math.round((performance.now() - start) * 100) / 100;
+        const msg = err && typeof err === 'object' && 'message' in err ? err.message : String(err);
+        results.push({ name, key, ...(parent ? { parent } : {}), status: 'fail', quality: 'LOW', applicability: { status: 'error', reason: 'Validator could not complete: ' + msg }, errors: [msg], warnings: [], passed: 0, total: 1, durationMs });
+      } finally {
+        // docguard.verdict-contract#FR-005: every gap belongs to the validator during whose run it happened.
+        results[results.length - 1].observations = closeObservations();
+      }
     }
 
-    const start = performance.now();
-    try {
-      const result = fn();
-      const durationMs = Math.round((performance.now() - start) * 100) / 100;
-      results.push({ ...result, name, key, ...(parent ? { parent } : {}), durationMs, ...classifyResult(result) });
-    } catch (err) {
-      const durationMs = Math.round((performance.now() - start) * 100) / 100;
-      results.push({ name, key, ...(parent ? { parent } : {}), status: 'fail', quality: 'LOW', applicability: { status: 'error', reason: 'Validator could not complete: ' + err.message }, errors: [err.message], warnings: [], passed: 0, total: 1, durationMs });
+    // ── Canonical-Sync runs AFTER main loop, BEFORE metrics-consistency.
+    //    Needs the live validator results to count "real" validators that ran.
+    //    (Pre-canonical-sync ordering — comes before metrics-consistency so the
+    //    metrics validator sees a stable surface count.)
+    if (naMarkers.has('canonicalSync')) {
+      results.push(naResult('Canonical-Sync', 'canonicalSync'));
+    } else if (validators.canonicalSync !== false) {
+      const start = performance.now();
+      openObservations();
+      try {
+        const result = validateCanonicalSync(projectDir, config, results);
+        const durationMs = Math.round((performance.now() - start) * 100) / 100;
+        results.push({ ...result, name: 'Canonical-Sync', key: 'canonicalSync', durationMs, ...classifyResult(result) });
+      } catch (err) {
+        const durationMs = Math.round((performance.now() - start) * 100) / 100;
+        const msg = err && typeof err === 'object' && 'message' in err ? err.message : String(err);
+        results.push({ name: 'Canonical-Sync', key: 'canonicalSync', status: 'fail', quality: 'LOW', applicability: { status: 'error', reason: 'Validator could not complete: ' + msg }, errors: [msg], warnings: [], passed: 0, total: 1, durationMs });
+      } finally {
+        results[results.length - 1].observations = closeObservations();
+      }
     }
+
+    // ── Metrics-Consistency runs AFTER all other validators (needs their results) ──
+    if (naMarkers.has('metricsConsistency')) {
+      results.push(naResult('Metrics-Consistency', 'metricsConsistency'));
+    } else if (validators.metricsConsistency !== false) {
+      const start = performance.now();
+      openObservations();
+      try {
+        const result = validateMetricsConsistency(projectDir, config, results);
+        const durationMs = Math.round((performance.now() - start) * 100) / 100;
+        results.push({ ...result, name: 'Metrics-Consistency', key: 'metricsConsistency', durationMs, ...classifyResult(result) });
+      } catch (err) {
+        const durationMs = Math.round((performance.now() - start) * 100) / 100;
+        const msg = err && typeof err === 'object' && 'message' in err ? err.message : String(err);
+        results.push({ name: 'Metrics-Consistency', key: 'metricsConsistency', status: 'fail', quality: 'LOW', applicability: { status: 'error', reason: 'Validator could not complete: ' + msg }, errors: [msg], warnings: [], passed: 0, total: 1, durationMs });
+      } finally {
+        results[results.length - 1].observations = closeObservations();
+      }
+    }
+  } finally {
+    runGaps = closeObservations();
   }
 
-  // ── Canonical-Sync runs AFTER main loop, BEFORE metrics-consistency.
-  //    Needs the live validator results to count "real" validators that ran.
-  //    (Pre-canonical-sync ordering — comes before metrics-consistency so the
-  //    metrics validator sees a stable surface count.)
-  if (naMarkers.has('canonicalSync')) {
-    results.push(naResult('Canonical-Sync', 'canonicalSync'));
-  } else if (validators.canonicalSync !== false) {
-    const start = performance.now();
-    try {
-      const result = validateCanonicalSync(projectDir, config, results);
-      const durationMs = Math.round((performance.now() - start) * 100) / 100;
-      results.push({ ...result, name: 'Canonical-Sync', key: 'canonicalSync', durationMs, ...classifyResult(result) });
-    } catch (err) {
-      const durationMs = Math.round((performance.now() - start) * 100) / 100;
-      results.push({ name: 'Canonical-Sync', key: 'canonicalSync', status: 'fail', quality: 'LOW', applicability: { status: 'error', reason: 'Validator could not complete: ' + err.message }, errors: [err.message], warnings: [], passed: 0, total: 1, durationMs });
-    }
-  }
-
-  // ── Metrics-Consistency runs AFTER all other validators (needs their results) ──
-  if (naMarkers.has('metricsConsistency')) {
-    results.push(naResult('Metrics-Consistency', 'metricsConsistency'));
-  } else if (validators.metricsConsistency !== false) {
-    const start = performance.now();
-    try {
-      const result = validateMetricsConsistency(projectDir, config, results);
-      const durationMs = Math.round((performance.now() - start) * 100) / 100;
-      results.push({ ...result, name: 'Metrics-Consistency', key: 'metricsConsistency', durationMs, ...classifyResult(result) });
-    } catch (err) {
-      const durationMs = Math.round((performance.now() - start) * 100) / 100;
-      results.push({ name: 'Metrics-Consistency', key: 'metricsConsistency', status: 'fail', quality: 'LOW', applicability: { status: 'error', reason: 'Validator could not complete: ' + err.message }, errors: [err.message], warnings: [], passed: 0, total: 1, durationMs });
-    }
+  // ── Mirrors (specs/100-file-kinds FR-014) ──
+  // A finding a validator raised on each of several identical copies (AGENTS.md, CLAUDE.md and the Copilot file; a
+  // skill under two agent roots) is one finding on the first path, listing every path. It runs before the baseline,
+  // so a baseline that froze the copies shows the extra ones as no longer occurring, and on the pre-commit subset too.
+  // The kept finding's message and location are the ones the validator wrote, so its baseline fingerprint is unchanged.
+  let mirrorClusters = null;
+  for (const r of results) {
+    if (!Array.isArray(r.findings) || r.findings.length < 2 || r.errors.length + r.warnings.length !== r.findings.length) continue;
+    try { mirrorClusters ??= identicalClusters(projectDir, config); } catch { mirrorClusters = []; }
+    const { findings: kept, removed } = collapseMirrorFindings(r.findings, mirrorClusters);
+    if (removed === 0 && kept.every((f, i) => f === r.findings[i])) continue;
+    r.findings = kept;
+    r.errors = kept.filter(f => f.severity === 'error').map(f => f.message);
+    r.warnings = kept.filter(f => f.severity !== 'error').map(f => f.message);
+    r.total = r.passed + kept.length;
+    Object.assign(r, classifyResult(r));
   }
 
   // ── Adoption baseline (v0.33) ──
@@ -506,7 +763,14 @@ export function runGuardInternal(projectDir, config) {
       r.errors = kept.filter(f => f.severity === 'error').map(f => f.message);
       r.warnings = kept.filter(f => f.severity !== 'error').map(f => f.message);
       r.total = r.passed + kept.length;
-      Object.assign(r, classifyResult(r));
+      if (r.total === 0) {
+        r.performed = Math.max(r.performed || 0, removed);
+        r.status = 'pass';
+        r.quality = 'HIGH';
+        r.applicability = { status: 'checked', reason: `Checked (${removed} pre-existing finding(s) suppressed by baseline)` };
+      } else {
+        Object.assign(r, classifyResult(r));
+      }
     }
     // Both numbers fall out of the loop above at no extra cost. A fingerprint
     // whose budget was consumed still fires today (frozen, never resolved); one
@@ -523,8 +787,55 @@ export function runGuardInternal(projectDir, config) {
   for (const key of ['canonicalSync', 'metricsConsistency']) {
     if (validators[key] === false && !results.some(r => r.key === key)) results.push({ key, name: key === 'canonicalSync' ? 'Canonical-Sync' : 'Metrics-Consistency', status: 'skipped', quality: null, errors: [], warnings: [], passed: 0, total: 0, durationMs: 0 });
   }
-  for (const result of results) result.applicability = describeCheckCoverage(projectDir, config, result);
+  // A gap anywhere means shared inputs (tracked-file lists, registry
+  // projections, caches) may be incomplete for every validator that read them,
+  // so absence claims are withheld run-wide, not only where the gap was seen.
+  const runHasGaps = runGaps.length > 0 || results.some(r => (r.observations || []).length > 0);
+  for (const result of results) {
+    result.observations ||= [];
+    // docguard.verdict-contract#FR-006: an absence claim is unprovable on an
+    // incomplete view. Withhold it while any gap stands.
+    if (runHasGaps && Array.isArray(result.findings) && result.findings.some(f => ABSENCE_CLAIM_CODES.has(f.code))) {
+      if (result.observations.length === 0) {
+        result.observations = [{ operation: 'run-level observation gap', cause: 'another check could not observe shared inputs (see verdicts.gaps)', scope: { count: 0 }, propagated: true }];
+      }
+      const kept = result.findings.filter(f => !ABSENCE_CLAIM_CODES.has(f.code));
+      const withheld = result.findings.length - kept.length;
+      result.findings = kept;
+      result.errors = kept.filter(f => f.severity === 'error').map(f => f.message);
+      result.warnings = kept.filter(f => f.severity !== 'error').map(f => f.message);
+      result.total = result.passed + kept.length;
+      result.withheld = withheld;
+      Object.assign(result, classifyResult(result));
+      result.observations = result.observations.map((g, i) => (i === 0 ? { ...g, withheld } : g));
+    }
+    result.applicability = describeCheckCoverage(projectDir, config, result);
+    result.verdict = deriveVerdict(result, { strict });
+    // specs/097 FR-006: a validator that decided it does not apply is skipped. Spec 081 FR-003
+    // lets only a `not-applicable` result be skipped, so the applicability becomes
+    // not-applicable with the validator's evidence as its reason; what it was is kept in
+    // `before`, so nothing is lost.
+    if (strict && result.verdict === 'skipped' && result.applies?.applies === false && result.applicability.class !== 'not-applicable') {
+      const { status, reason } = result.applicability;
+      result.applicability = { status: 'not-applicable', reason: result.applies.evidence, class: 'not-applicable', before: { status, reason } };
+    }
+  }
+  // docguard.enforcement-ladder#FR-001–FR-003: composed from the verdicts above,
+  // present only when the project names required checks.
+  const required = requiredCheckStatus(config, results);
+  if (required) {
+    const reqResult = {
+      ...resultFromFindings(required.findings, { passed: required.required.length - required.findings.length, total: required.required.length }),
+      name: 'Required-Checks', key: 'requiredChecks', durationMs: 0, observations: [],
+    };
+    Object.assign(reqResult, classifyResult(reqResult));
+    reqResult.applicability = describeCheckCoverage(projectDir, config, reqResult);
+    reqResult.verdict = deriveVerdict(reqResult, { strict });
+    results.push(reqResult);
+  }
   const checkCoverage = summarizeCheckCoverage(results);
+  const verdicts = summarizeVerdicts(results);
+  for (const g of runGaps) verdicts.gaps.push({ validator: null, ...g });
   const activeResults = results.filter(r => r.status !== 'skipped');
   const totalErrors = activeResults.reduce((sum, r) => sum + r.errors.length, 0);
   const totalWarnings = activeResults.reduce((sum, r) => sum + r.warnings.length, 0);
@@ -543,17 +854,21 @@ export function runGuardInternal(projectDir, config) {
     let errors = 0, warnings = 0, infos = 0;
     if (Array.isArray(v.findings) && v.findings.length > 0) {
       for (const finding of v.findings) {
-        const enforcement = resolveFindingEnforcement(config, finding, policyKey(v.key));
-        finding.effectiveSeverity = enforcement.level;
-        finding.enforcement = enforcement;
-        if (enforcement.level === 'error') errors++;
-        else if (enforcement.level === 'warn') warnings++;
+        const level = resolveFindingEnforcement(config, finding, policyKey(v.key), gatingContext);
+        finding.effectiveSeverity = level.level;
+        finding.enforcement = level;
+        if (level.level === 'error') errors++;
+        else if (level.level === 'warn') warnings++;
         else infos++;
       }
     } else {
-      errors = v.errors.length;
+      // FR-008: a validator the 0.47.0 defaults left off reports its intrinsic errors as warnings under strict,
+      // unless the project turned it on (docguard.field-report-fixes#FR-001): the same set as the structured branch.
+      const demoted = strict && gatingContext.offByDefault.has(v.key) ? v.errors.length : 0;
+      errors = v.errors.length - demoted;
+      warnings = demoted;
       if (v.severity === 'high') errors += v.warnings.length;
-      else if (v.severity === 'medium') warnings = v.warnings.length;
+      else if (v.severity === 'medium') warnings += v.warnings.length;
       else infos = v.warnings.length;
     }
     v.effectiveErrors = errors;
@@ -564,6 +879,25 @@ export function runGuardInternal(projectDir, config) {
   const effectiveErrors = activeResults.reduce((sum, v) => sum + v.effectiveErrors, 0);
   const effectiveWarnings = activeResults.reduce((sum, v) => sum + v.effectiveWarnings, 0);
   const effectiveInfos = activeResults.reduce((sum, v) => sum + v.effectiveInfos, 0);
+  // specs/097 FR-007/FR-015: what strict reports. The pre-commit subset does not run
+  // the full validator set, so it never evaluates the unexamined rule (the report
+  // says so with `evaluated: false`).
+  // spec 104 FR-022: documents the semantic-claim extractor does not read because of their language. It is not a
+  // validator, so strict reads them as the result of a pseudo validator that carries `unexaminedDocuments`: the
+  // same cause and the same route as every other validator. Empty (and free) without `docs.language`.
+  let claimLanguageGaps = [];
+  if (!lite && config?.docs?.language) {
+    try { claimLanguageGaps = claimDocumentsNotSupported(projectDir, config); } catch { claimLanguageGaps = []; }
+  }
+  const strictInput = claimLanguageGaps.length
+    ? [...results, { key: 'semanticClaims', name: 'Semantic claims', verdict: 'pass', findings: [], performed: 1, unexaminedDocuments: claimLanguageGaps }]
+    : results;
+  const strictReport = strict ? buildStrictReport(strictInput, { baselineSuppressed, lite, markers: listValidatorMarkers(projectDir, allValidatorKeys), enforcement, runningVersion: CLI_VERSION, pendingCodes: gatingContext.pendingCodes, ignoredDisabled }) : null;
+  // docguard.field-report-fixes#FR-002: possible secrets in product code that strict demoted, so a default run says so.
+  if (strictReport) {
+    strictReport.demotedProductSecrets = activeResults.flatMap(v => v.findings || [])
+      .filter(f => /^SEC00[1-6]$/.test(f.code || '') && f.context !== 'test-path' && f.enforcement?.source === 'strict-demoted').length;
+  }
 
   // The headline status word MUST agree with the exit code, which is
   // severity-aware (effectiveErrors/effectiveWarnings, computed above).
@@ -586,19 +920,29 @@ export function runGuardInternal(projectDir, config) {
   // they never change errors/warnings/exit code. Skipped on the --changed-only
   // lite path, which trades coverage for sub-2s speed and shouldn't pay for a
   // repo-wide Markdown walk.
-  const lite = Array.isArray(config.changedFiles);
   let coverage = null;
+  let files = null;
+  let unanalyzed = null;
   let semanticClaims = null;
   const evidence = results.find(result => result.key === 'evidence')?.evidence || null;
   if (!lite) {
     try { coverage = computeDocCoverage(projectDir, config); } catch { coverage = null; }
+    try { unanalyzed = computeUnanalyzed(projectDir, config); } catch { unanalyzed = null; }
+    try { files = { kinds: computeFileKinds(projectDir, config), mirrors: computeFileMirrors(projectDir, config) }; } catch { files = null; }
+    // docguard.completion-upkeep#FR-018: the evidence files SPR011 does not byte-compare, because this many closed specs share them.
+    try {
+      const loaded = readSpecRegistry(projectDir);
+      if (loaded.value) files = { ...(files || {}), completionHubs: { threshold: HUB_THRESHOLD, files: evidenceHubs(loaded.value) } };
+    } catch { /* visibility only: a registry that cannot be read is reported elsewhere */ }
     try {
       const claims = extractSemanticClaims(projectDir, config);
       const scoped = coverSemanticClaims(claims, evidence);
-      semanticClaims = { count: scoped.unverified, discovered: scoped.total, verifiedWithinScope: scoped.verifiedWithinScope, coveredClaimIds: scoped.covered };
+      semanticClaims = { count: scoped.unverified, discovered: scoped.total, verifiedWithinScope: scoped.verifiedWithinScope, coveredClaimIds: scoped.covered,
+        ...(claimLanguageGaps.length ? { languageNotSupported: claimLanguageGaps.map(({ path, language, tag, reason }) => ({ path, language, tag, reason })) } : {}) };
     }
     catch { semanticClaims = null; }
   }
+  const duplicateStateFiles = findDuplicateStateFiles(projectDir);
 
   return {
     project: config.projectName,
@@ -621,11 +965,24 @@ export function runGuardInternal(projectDir, config) {
     baselineBySeverity,
     baselineStillFiring,
     baselineStale,
+    // A gap withholds findings, so an unseen fingerprint may still be live.
+    ...(baselineMap && verdicts.gaps.length > 0 ? { baselineStaleUncertain: true } : {}),
     baselineAgeDays: baselineAge,
     coverage,
+    // docguard.file-kinds#FR-010: copies left out of a role stay visible.
+    ...(files ? { files } : {}),
     checkCoverage,
+    verdicts,
+    enforcement,
+    ...(strictReport ? { strict: strictReport } : {}),
+    ...(required ? { requiredChecks: { required: required.required, undecided: required.undecided } } : {}),
     semanticClaims,
     evidence,
+    // docguard.recorded-document-reviews#FR-011: agents read these files every
+    // session, so their staleness is said first, whatever its severity.
+    staleInstructions: staleInstructionsOf(allFindings),
+    // docguard.analysis-disclosure#FR-002: what DocGuard recognized and no check read (visibility only).
+    ...(unanalyzed ? { unanalyzed } : {}),
     // Benchmark evidence for the codes this run actually emitted. Codes the
     // corpus never exercised say so; none inherits another code's measurement.
     precisionEvidence: precisionEvidenceBlock(allFindings.map(f => f.code), CLI_VERSION),
@@ -635,8 +992,12 @@ export function runGuardInternal(projectDir, config) {
     validatorMarkerWarnings: unknownMarkers.map(
       u => `Unknown validator key "${u.raw}" in a docguard:validator marker — ignored. Valid keys: ${allValidatorKeys.join(', ')}`
     ),
+    ...(duplicateStateFiles.length ? { duplicateStateFiles } : {}),
     timestamp: new Date().toISOString(),
   };
+  } finally {
+    closeRunContext();
+  }
 }
 
 /**
@@ -656,7 +1017,7 @@ export function incompleteCoverage(checkCoverage) {
 }
 
 /**
- * Badge colour for a run.
+ * Badge color for a run.
  *
  * `passed/total` counts CHECKS, and its denominator excludes every validator
  * that could not run — so a run can print 100% while part of the project went
@@ -691,7 +1052,7 @@ export function badgeColor(pct, incomplete = 0) {
  * Freshness (git log), Traceability (REQ scan), Doc-Quality (prose lint) —
  * stay off for speed.
  */
-export const CHANGED_ONLY_VALIDATORS = ['docsSync', 'environment', 'apiSurface', 'drift', 'todoTracking', 'evidence', 'docDependency'];
+export { CHANGED_ONLY_VALIDATORS };
 
 /**
  * Build a validators map that enables the pre-commit-lite set — PLUS any
@@ -706,21 +1067,20 @@ export const CHANGED_ONLY_VALIDATORS = ['docsSync', 'environment', 'apiSurface',
  * on regardless of the lite set, unless the user also explicitly disabled them.
  */
 export function liteValidatorsConfig(config = {}) {
-  const all = [
-    'structure', 'docSections', 'docsSync', 'drift', 'changelog', 'testSpec', 'environment',
-    'security', 'architecture', 'freshness', 'traceability', 'docsDiff',
-    'apiSurface', 'metadataSync', 'docsCoverage', 'docQuality', 'todoTracking',
-    'schemaSync', 'specKit', 'crossReference', 'generatedStaleness',
-    'canonicalSync', 'surfaceSync', 'metricsConsistency', 'documentLifecycle',
-    'specRegistry', 'diffSuspicion', 'referenceExistence', 'apiDocSmells',
-    'evidence', 'docDependency', 'requirementAnchors', 'pathScopedRules', 'docOwnership', 'suppressions',
-  ];
+  const all = ALL_VALIDATOR_KEYS;
   const userValidators = (config && config.validators) || {};
   const exactHighValidators = new Set(
     Object.entries(config.findingSeverity || {})
-      .filter(([, level]) => typeof level === 'string' && level.toLowerCase() === 'high')
+      .filter(([, level]) => {
+        if (typeof level === 'string') return level.toLowerCase() === 'high';
+        if (level && typeof level === 'object' && !Array.isArray(level)) {
+          return Object.values(level).some(v => typeof v === 'string' && v.toLowerCase() === 'high');
+        }
+        return false;
+      })
       .map(([code]) => CODES[code.toUpperCase()]?.validator)
       .filter(Boolean)
+      .map(v => v.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase()))
   );
   const out = {};
   for (const k of all) {
@@ -731,6 +1091,9 @@ export function liteValidatorsConfig(config = {}) {
     if (!enabled && (resolveSeverity(config, policy) === 'high' || exactHighValidators.has(k)) && userSwitch !== false) {
       enabled = true;
     }
+    // As in a full guard: an explicit `false` turns a validator off, and strict does not honor it.
+    // @implements docguard.pending-change-and-backup-fixes#FR-003
+    if (enabled && userSwitch === false && resolveEnforcement(config).mode !== 'strict') enabled = false;
     out[k] = enabled;
   }
   return out;
@@ -744,12 +1107,22 @@ export function runGuard(projectDir, config, flags) {
   // fast subset (Docs-Sync, Environment, API-Surface). Designed for husky/
   // lefthook hooks; expects to finish in under 2 seconds.
   if (flags.changedOnly) {
-    // Compute the set of changed files since the given ref (default HEAD~1 —
-    // the pre-commit common case: "files changed in this commit vs the last
-    // committed state"). Validators that opt into `config.changedFiles` can
-    // scope to this list; others run normally over the whole tree.
-    const ref = flags.since || 'HEAD~1';
-    const changed = isGitRepo(projectDir) ? changedFilesSince(projectDir, ref) : [];
+    // Compute the set of changed files. Validators that opt into
+    // `config.changedFiles` can scope to this list; others run normally over
+    // the whole tree. In a pre-commit hook the commit being made is still in
+    // the index and the working tree, so pending tracked changes are compared
+    // with HEAD. Otherwise the range is `--since`, or the last commit.
+    // @implements docguard.pending-change-and-backup-fixes#FR-004
+    const pending = !flags.since && isGitRepo(projectDir) && hasPendingTrackedChanges(projectDir);
+    const ref = flags.since || (pending ? 'HEAD' : 'HEAD~1');
+    let changed = [];
+    if (pending) {
+      changed = workingTreeChangedFiles(projectDir);
+    } else if (isGitRepo(projectDir)) {
+      const wt = !flags.since ? workingTreeChangedFiles(projectDir) : [];
+      const sinceFiles = changedFilesSince(projectDir, ref);
+      changed = wt.length > 0 ? [...new Set([...wt, ...sinceFiles])] : sinceFiles;
+    }
     const liteVals = liteValidatorsConfig(config);
     // Validators that ran beyond the lite set because they're severity=high.
     const escalated = Object.keys(liteVals).filter(
@@ -759,17 +1132,23 @@ export function runGuard(projectDir, config, flags) {
       ...config,
       validators: liteVals,
       changedFiles: changed,
-      changedSinceRef: ref,
+      // Null in a pending run: there is no committed range, only the working-tree diff.
+      changedSinceRef: pending ? null : ref,
+      changedInWorkingTree: pending,
     };
     const label = changed.length > 0
-      ? `${changed.length} file(s) changed since ${ref}`
-      : `no changes since ${ref} — running all ${CHANGED_ONLY_VALIDATORS.length} lite validators on full tree`;
+      ? `${changed.length} file(s) changed since ${ref}${pending ? ' (staged, unstaged and untracked)' : ''}`
+      : `${pending ? 'only deletions' : 'no changes'} since ${ref} — running all ${CHANGED_ONLY_VALIDATORS.length} lite validators on full tree`;
     const escalatedNote = escalated.length > 0
       ? ` ${c.yellow}+ ${escalated.length} high-severity validator(s): ${escalated.join(', ')}${c.reset}`
       : '';
     // docguard.output-ux#FR-001: in a machine format stdout is the artifact,
     // so the note explaining the reduced validator set goes to stderr.
-    const note = `${c.cyan}⚡ docguard guard --changed-only${c.reset} ${c.dim}(${label})${c.reset}${escalatedNote}\n`;
+    // specs/097: the lite set is not the full validator set, so strict's
+    // unexamined-validator rule is not evaluated here; say so in one line.
+    const strictNote = resolveEnforcement(config).mode === 'strict'
+      ? `\n${c.dim}   enforcement strict: the unexamined-validator rule needs the full validator set and is not evaluated under --changed-only${c.reset}` : '';
+    const note = `${c.cyan}⚡ docguard guard --changed-only${c.reset} ${c.dim}(${label})${c.reset}${escalatedNote}${strictNote}\n`;
     if (['json', 'sarif', 'junit'].includes(flags.format)) process.stderr.write(`${note}\n`);
     else console.log(note);
   }
@@ -787,11 +1166,21 @@ export function runGuard(projectDir, config, flags) {
       return;
     }
     const fullData = runGuardInternal(projectDir, { ...config, baseline: false });
+    // docguard.verdict-contract (Edge Cases, baseline): findings withheld by a
+    // failed observation would silently drop out of the frozen set and come
+    // back as "new" on the next healthy run. Refuse until git answers.
+    const gaps = fullData.verdicts?.gaps || [];
+    if (gaps.length > 0) {
+      console.error(`${c.red}✗ --update-baseline refused: ${gaps.length} observation(s) failed this run (${[...new Set(gaps.map(g => g.operation))].join(', ')}), so some findings were withheld. Rerun when git answers.${c.reset}`);
+      process.exitCode = 1;
+      return;
+    }
     const n = saveBaseline(projectDir, fullData.findings || []);
+    const baselineRel = resolveStatePath(projectDir, 'baseline').rel;
     if (flags.format === 'json') {
-      process.stdout.write(JSON.stringify({ written: true, file: BASELINE_FILE, fingerprints: n, findings: (fullData.findings || []).length }, null, 2) + '\n');
+      process.stdout.write(JSON.stringify({ written: true, file: baselineRel, fingerprints: n, findings: (fullData.findings || []).length }, null, 2) + '\n');
     } else {
-      console.log(`${c.green}✅ Baseline written:${c.reset} ${BASELINE_FILE} (${n} fingerprint(s))`);
+      console.log(`${c.green}✅ Baseline written:${c.reset} ${baselineRel} (${n} fingerprint(s))`);
       console.log(`${c.dim}   Commit it. guard/ci now gate only NEW findings; --no-baseline shows everything.${c.reset}`);
     }
     process.exitCode = 0;
@@ -803,13 +1192,25 @@ export function runGuard(projectDir, config, flags) {
   // A project with no .docguard.json has not adopted DocGuard. Its "failures"
   // are missing canonical docs, which is not the same fact as "this project
   // failed its checks" — and consumers need to tell them apart. Exit 3 says
-  // "not initialised": still non-zero, so a CI gate that fails on any non-zero
+  // "not initialized": still non-zero, so a CI gate that fails on any non-zero
   // status is unchanged, but the generated Git hook can let the commit through
   // instead of blocking a project that never adopted the tool.
   const uninitialised = !existsSync(resolvePath(projectDir, '.docguard.json'));
-  const exitFor = d => (d.effectiveErrors > 0
-    ? (uninitialised ? 3 : 1)
-    : d.effectiveWarnings > 0 ? 2 : 0);
+  // docguard.verdict-contract#FR-011: exit 4 when the project asked that every
+  // check decide and one could not. Distinct from 2 so a pipeline that
+  // tolerates warnings still stops; an error still outranks it.
+  const undecided = d => (d.validators || []).filter(v => v.verdict === 'inconclusive' || v.verdict === 'blocked');
+  // docguard.enforcement-ladder#FR-001: a required check that did not decide also exits 4.
+  const requiredUndecided = d => d.requiredChecks?.undecided || [];
+  // docguard.field-report-fixes#FR-011: one function decides, and the JSON carries what it decided.
+  const failOnWarning = Boolean(flags.failOnWarning);
+  const warningsExitZero = Boolean(flags.warningsExitZero || data.enforcement?.warningsExitZero);
+  const decision = guardExitDecision(data, { uninitialised, failOnInconclusive: Boolean(flags.failOnInconclusive), failOnWarning, warningsExitZero });
+  data.exitCode = decision.exitCode;
+  data.outcome = decision.outcome;
+  // docguard.lifecycle-visibility#FR-006: `outcome` keeps its values; this says every cause that blocks.
+  data.blockedBy = guardBlockedBy(data, { failOnInconclusive: Boolean(flags.failOnInconclusive), failOnWarning });
+  const exitFor = () => decision.exitCode;
 
   // ── SARIF output (2.1.0) ──
   // Same flush discipline as the JSON branch below (bug-105): set exitCode and
@@ -852,6 +1253,9 @@ export function runGuard(projectDir, config, flags) {
   // ── Text output ──
   console.log(`${c.bold}🛡️  DocGuard Guard — ${config.projectName}${c.reset}`);
   console.log(`${c.dim}   Directory: ${projectDir}${c.reset}\n`);
+  if (data.staleInstructions?.length) {
+    console.log(`  ${c.yellow}⚠ Agents are being served stale instructions: ${data.staleInstructions.map(s => `${s.doc} (${s.codes.join(', ')})`).join('; ')}${c.reset}\n`);
+  }
 
   for (const v of data.validators) {
     if (v.status === 'skipped') {
@@ -864,7 +1268,9 @@ export function runGuard(projectDir, config, flags) {
     // Not applicable — nothing to validate. Render neutrally (NOT a green pass)
     // so the reader can tell "checked and clean" apart from "nothing checked".
     if (v.status === 'na') {
-      const showReason = flags.verbose || ['unsupported', 'partial', 'missing-prerequisite', 'error'].includes(v.applicability.status);
+      const showReason = flags.verbose || v.verdict === 'inconclusive' || ['unsupported', 'partial', 'missing-prerequisite', 'error'].includes(v.applicability.status)
+        || (data.enforcement?.mode === 'strict' && v.applies?.applies === false) // FR-006: say what was looked for
+        || (data.strict?.unexamined || []).some(u => u.validator === v.key && u.blocking);
       const reason = showReason ? ` ${c.dim}(${v.applicability.reason})${c.reset}` : '';
       console.log(`  ${c.dim}➖ ${v.name}${c.reset} ${c.dim}[${v.applicability.status}]${c.reset}${reason}`);
       continue;
@@ -874,8 +1280,14 @@ export function runGuard(projectDir, config, flags) {
     const qColor = v.quality === 'HIGH' ? c.green : v.quality === 'MEDIUM' ? c.yellow : c.red;
     const qBadge = `${qColor}[${v.quality}]${c.reset}`;
 
+    // docguard.enforcement-ladder#FR-012: a validator whose every finding is
+    // informational (an advisory code, or one findingSeverity demoted) gates
+    // nothing, so its row is informational, not a warning.
+    const advisoryOnly = v.status === 'warn' && v.effectiveStatus === 'pass';
     if (v.status === 'pass') {
       console.log(`  ${c.green}✅ ${v.name}${c.reset} ${qBadge}${c.dim}  ${v.passed}/${v.total} checks passed${c.reset}`);
+    } else if (advisoryOnly) {
+      console.log(`  ${c.cyan}ℹ️  ${v.name}${c.reset} ${qBadge}${c.dim}  ${v.passed}/${v.total} checks passed · advisory findings only${c.reset}`);
     } else if (v.status === 'fail') {
       console.log(`  ${c.red}❌ ${v.name}${c.reset} ${qBadge}${c.dim}  ${v.passed}/${v.total} checks passed${c.reset}`);
     } else {
@@ -883,6 +1295,16 @@ export function runGuard(projectDir, config, flags) {
     }
     if (v.requirementCoverage?.deferred > 0) {
       console.log(`     ${c.dim}${v.requirementCoverage.deferred} planned requirement(s) deferred by reviewed lifecycle${c.reset}`);
+    }
+    // spec 104 FR-017: a metric skipped for a document's language is said, never counted. One line per validator.
+    if (v.skippedMetrics?.length) {
+      const docs = [...new Set(v.skippedMetrics.map(m => m.document))];
+      const codes = [...new Set(v.skippedMetrics.map(m => m.code))].join(', ');
+      console.log(`     ${c.dim}skipped (language-not-supported): ${codes} for ${docs.length} document(s), language ${[...new Set(v.skippedMetrics.map(m => m.language))].map(l => `"${l}"`).join(', ')}${c.reset}`);
+    }
+    // docguard.verdict-contract#FR-015: a check that could not decide says why, without --verbose.
+    if (v.verdict === 'inconclusive' && v.applicability?.reason) {
+      console.log(`     ${c.yellow}? inconclusive:${c.reset} ${c.dim}${v.applicability.reason}${c.reset}`);
     }
 
     // --show-failing forces enumeration of every error/warning regardless of
@@ -894,21 +1316,37 @@ export function runGuard(projectDir, config, flags) {
     // v0.27: render from structured findings when the validator emits them
     // (each issue carries a code, confidence, and a `→ suggestion`); otherwise
     // fall back to the legacy error/warning strings. Identical gating.
-    for (const item of renderableItems(v)) {
-      if (item.severity === 'error' && !showErr) continue;
-      if (item.severity === 'warn' && !showWarn) continue;
+    // T028b: identical repository-wide FRS002 lines train a reader to skip them. Text shows the
+    // FRS002_SHOWN most stale and one line for the rest; --verbose and JSON keep every one, so the exit
+    // code, the totals and the baseline do not move.
+    let items = renderableItems(v);
+    let hiddenFrs002 = 0;
+    if (v.key === 'freshness' && !flags.verbose) {
+      const frs002 = rankFrs002(items.filter(i => i.code === 'FRS002'));
+      hiddenFrs002 = Math.max(0, frs002.length - FRS002_SHOWN);
+      items = [...items.filter(i => i.code !== 'FRS002'), ...frs002.slice(0, FRS002_SHOWN)];
+    }
+    for (const item of items) {
       const effective = item.effectiveSeverity || item.severity;
+      if (effective !== 'error') {
+        if (item.severity === 'error' && !showErr) continue;
+        if (item.severity === 'warn' && !showWarn) continue;
+      }
       const mark = effective === 'error' ? `${c.red}✗` : effective === 'info' ? `${c.cyan}•` : `${c.yellow}⚠`;
       const codeTag = item.code ? `${c.dim}[${item.code}]${c.reset} ` : '';
       // Two distinct annotations, because they answer different questions.
       // `low confidence` = the detector may have misread its input.
-      // `review` = the detector read its input correctly and the judgement is
+      // `review` = the detector read its input correctly and the judgment is
       // yours. A finding can be neither, either, or both.
       const conf = item.confidence === 'low'
         ? ` ${c.dim}(low confidence — possible false positive)${c.reset}` : '';
       const disp = item.disposition === 'escalate' && item.confidence !== 'low'
         ? ` ${c.dim}(review — signal, not a verdict)${c.reset}` : '';
       console.log(`     ${mark} ${codeTag}${item.message}${c.reset}${conf}${disp}`);
+      // docguard.file-kinds#FR-014: identical mirrors carry one finding; say where else it applies.
+      if (Array.isArray(item.mirrors) && item.mirrors.length > 1 && !MIRROR_DRIFT_CODES.has(item.code)) {
+        console.log(`       ${c.dim}also in: ${item.mirrors.slice(1).join(', ')}${c.reset}`);
+      }
       if (item.suggestion?.text) {
         console.log(`       ${c.cyan}→${c.reset} ${c.dim}${item.suggestion.text}${c.reset}`);
         if (item.suggestion.command) {
@@ -917,6 +1355,9 @@ export function runGuard(projectDir, config, flags) {
           console.log(`         ${c.dim}${item.suggestion.pragma}${c.reset}`);
         }
       }
+    }
+    if (hiddenFrs002 > 0 && showWarn) {
+      console.log(`     ${c.yellow}⚠${c.reset} ${c.dim}[FRS002] and ${hiddenFrs002} more document(s) due for review by the repository-wide count — \`docguard guard --verbose\` lists them all${c.reset}`);
     }
     // If a validator reports passed < total but has no errors/warnings, surface
     // the gap honestly so users aren't left wondering where the deficit went.
@@ -928,8 +1369,46 @@ export function runGuard(projectDir, config, flags) {
 
   // Summary
   console.log(`\n${c.bold}  ─────────────────────────────────────${c.reset}`);
+  // specs/097 FR-016: the first line of the summary states the mode and where it came from.
+  if (data.enforcement) {
+    console.log(`  ${c.dim}${uninitialised
+      ? 'Enforcement: standard — this project has no .docguard.json; run `docguard init` to adopt DocGuard (strict applies once it is initialized)'
+      : modeLine(data.enforcement)}${c.reset}`);
+  }
+  if (data.verdicts) {
+    const n = data.verdicts.counts;
+    console.log(`  ${c.dim}Verdicts: ${n.pass} pass · ${n.fail} fail · ${n.empty} empty · ${n.inconclusive} inconclusive · ${n.blocked} blocked · ${n.skipped} skipped${c.reset}`);
+    const named = new Set();
+    for (const u of requiredUndecided(data)) {
+      named.add(u.key);
+      console.log(`  ${c.red}✗ ${u.name} is ${u.verdict} (required check): ${u.reason || 'no reason recorded'}${c.reset}`);
+    }
+    if (flags.failOnInconclusive) {
+      for (const v of undecided(data)) {
+        if (named.has(v.key)) continue;
+        console.log(`  ${c.red}✗ ${v.name} is ${v.verdict} (--fail-on-inconclusive): ${v.applicability?.reason || 'no reason recorded'}${c.reset}`);
+      }
+    }
+  }
+  for (const line of data.strict ? strictSummaryLines(data.strict) : []) console.log(`  ${c.dim}${line}${c.reset}`);
+  if (data.unanalyzed?.length) {
+    console.log(`  ${c.dim}Not analyzed by DocGuard: ${data.unanalyzed.map(u => `${u.name} (${u.files} file${u.files === 1 ? '' : 's'}: ${u.missing.join(', ')})`).join('; ')}${c.reset}`);
+    const undeclared = data.unanalyzed.filter(u => u.missing.includes('declarations')).map(u => u.name);
+    if (undeclared.length) console.log(`  ${c.dim}Documented symbols and values in ${undeclared.join(', ')} code are not verified: DocGuard does not read their declarations.${c.reset}`);
+    const enable = data.unanalyzed.filter(u => u.enable).map(u => u.name);
+    if (enable.length) console.log(`  ${c.dim}${enable.join(' and ')} declarations are read when the tree-sitter tier is configured (${NATIVE_READER_SETTING}).${c.reset}`);
+  }
 
-  if (data.status === 'PASS') {
+  // An exit 4 outranks the severity verdict in what the run says: a check that
+  // examined nothing (or did not decide) blocks, so the line never says PASS or WARN.
+  const blockedBy4 = decision.exitCode === 4;
+  if (blockedBy4) {
+    const empty = (data.strict?.unexamined || []).filter(u => u.blocking).length;
+    const why = decision.outcome === 'unexamined'
+      ? `${empty} check(s) that apply examined nothing`
+      : 'a check did not decide';
+    console.log(`  ${c.red}${c.bold}⛔ BLOCKED${c.reset} ${c.red}— ${data.passed}/${data.total} passed, but ${why} (exit 4)${c.reset}`);
+  } else if (data.status === 'PASS') {
     // PASS can still carry raw warnings if a validator was demoted to
     // severity=low — surface that honestly rather than claiming a clean sweep.
     if (data.warnings > 0) {
@@ -949,14 +1428,34 @@ export function runGuard(projectDir, config, flags) {
     console.log(`  ${c.red}${c.bold}❌ FAIL${c.reset} ${c.red}— ${data.passed}/${data.total} passed, ${data.effectiveErrors} blocking issue(s)${warnSuffix}${c.reset}`);
   }
 
+  // specs/097 FR-014: under strict, a run that exits 1 or 4 says what to do next,
+  // as one block: the fix per unexamined validator, the command that records the
+  // existing findings, the waiver form, and the key that selects the lower mode.
+  // It is printed with --quiet too: that flag removes banners, not instructions.
+  if (data.strict && [1, 4].includes(exitFor(data))) {
+    console.log('');
+    for (const line of adoptLines(data.strict)) console.log(`  ${line.startsWith('Adopt') ? c.bold + line : c.dim + line}${c.reset}`);
+    console.log('');
+  }
+
+  // specs/097 FR-007: what DocGuard could not read does not change the exit code; it is said after the
+  // Adopt block, on every strict run that has something to say, so a limit of the tool is never mistaken
+  // for a gap in the project.
+  const unread = data.strict ? couldNotReadLines(data.strict) : [];
+  if (unread.length > 0) {
+    for (const line of unread) console.log(`  ${line.startsWith('DocGuard') ? c.bold + line : c.dim + line}${c.reset}`);
+    console.log('');
+  }
+
   // Baseline suppression is always visible — a gate that hides findings
   // silently is the false-green failure mode this tool exists to prevent.
+  const baselineLabel = resolveStatePath(projectDir, 'baseline').rel;
   if (data.baselineSuppressed > 0) {
     const sev = data.baselineBySeverity;
     const split = sev
       ? ` — ${[['error', 'error'], ['warn', 'warning'], ['info', 'info']].filter(([k]) => sev[k] > 0).map(([k, label]) => `${sev[k]} ${label}`).join(' · ')}`
       : '';
-    console.log(`  ${c.dim}📋 ${data.baselineSuppressed} pre-existing finding(s) suppressed by ${BASELINE_FILE}${split} (--no-baseline to show)${c.reset}`);
+    console.log(`  ${c.dim}📋 ${data.baselineSuppressed} pre-existing finding(s) suppressed by ${baselineLabel}${split} (--no-baseline to show)${c.reset}`);
     // Age the amnesty. Wording stays inside what the file can prove: entries
     // carry occurrence counts, not per-entry timestamps, so "still suppressed"
     // is demonstrable while "never triaged" would be a guess -- someone may have
@@ -966,13 +1465,22 @@ export function runGuard(projectDir, config, flags) {
       parts.push(`baseline is ${data.baselineAgeDays} day(s) old`);
     }
     if (data.baselineStillFiring > 0) parts.push(`${data.baselineStillFiring} still suppressed`);
-    if (data.baselineStale > 0) parts.push(`${data.baselineStale} no longer occur — safe to drop`);
+    const staleUncertain = (data.verdicts?.gaps?.length || 0) > 0;
+    if (data.baselineStale > 0) parts.push(staleUncertain
+      ? `${data.baselineStale} not seen this run, which withheld findings after a failed git call — not safe to drop yet`
+      : `${data.baselineStale} no longer occur — safe to drop`);
     if (parts.length) {
       // Bare flags, not skill(): that helper is declared further down this
       // function, and the suppression line above already uses the same style.
-      const action = data.baselineStale > 0 ? ' Re-freeze to drop them: --update-baseline' : '';
+      const action = data.baselineStale > 0 && !staleUncertain ? ' Re-freeze to drop them: --update-baseline' : '';
       console.log(`  ${c.dim}   ${parts.join('; ')}.${action}${c.reset}`);
     }
+  } else if (data.strict) {
+    // specs/097 FR-011: under strict every run says how many findings the baseline holds, zero included.
+    console.log(`  ${c.dim}📋 0 findings baselined (${baselineLabel}; \`docguard guard --update-baseline\` records the existing ones)${c.reset}`);
+  }
+  for (const dup of data.duplicateStateFiles || []) {
+    console.log(`  ${c.yellow}⚠️  Duplicate state files:${c.reset} ${c.dim}both ${dup.canonical} and ${dup.legacy} exist (preferring ${dup.canonical}); reconcile and delete ${dup.legacy}.${c.reset}`);
   }
 
   // Act vs escalate, immediately under the verdict: the verdict says whether
@@ -984,7 +1492,10 @@ export function runGuard(projectDir, config, flags) {
     const parts = [];
     if (act > 0) parts.push(`${c.cyan}${act} to fix${c.reset}${c.dim}`);
     if (escalate > 0) parts.push(`${c.yellow}${escalate} to review${c.reset}${c.dim}`);
-    console.log(`  ${c.dim}${parts.join(' · ')} ${c.reset}${c.dim}(fix = DocGuard names the correction; review = the judgement is yours)${c.reset}`);
+    console.log(`  ${c.dim}${parts.join(' · ')} ${c.reset}${c.dim}(fix = DocGuard names the correction; review = the judgment is yours)${c.reset}`);
+  }
+  if (decision.exitCode === 2) {
+    console.log(`  ${c.dim}Exit 2 = advisory warnings only (use --warnings-exit-zero for exit 0, or --fail-on-warning to fail with exit 1).${c.reset}`);
   }
 
   // ── Next steps — every run ends with a suggested action (v0.27) ──
@@ -998,7 +1509,9 @@ export function runGuard(projectDir, config, flags) {
   const surface = readAgentSurface(projectDir);
   const skill = (name) => commandHint(projectDir, surface, name);
 
-  if (data.status !== 'PASS') {
+  if (blockedBy4) {
+    console.log(`  ${c.dim}Next: run ${c.cyan}${skill('diagnose')}${c.dim} for fix prompts, resolve each item listed above, then run ${c.cyan}docguard guard${c.dim} again; the run stays blocked until then.${c.reset}`);
+  } else if (data.status !== 'PASS') {
     console.log(`  ${c.dim}Next: run ${c.cyan}${skill('diagnose')}${c.dim} to get AI fix prompts that resolve the issues above.${c.reset}`);
   } else {
     console.log(`  ${c.dim}Next: ${c.cyan}${skill('score')}${c.dim} for your CDD maturity score, or commit with confidence.${c.reset}`);
@@ -1046,7 +1559,8 @@ export function runGuard(projectDir, config, flags) {
     const cov = data.coverage;
     const unclassN = cov.unclassified.length;
     const tierLine = `${cov.canonical} canonical · ${cov.specKit ? `${cov.specKit} spec-kit · ` : ''}${cov.tracked} tracked · ${cov.ignored} ignored`
-      + (unclassN ? ` · ${c.yellow}${unclassN} outside any tier${c.reset}${c.dim}` : '');
+      + (unclassN ? ` · ${c.yellow}${unclassN} outside any tier${c.reset}${c.dim}` : '')
+      + (cov.vendoredInstructions?.length ? ` · ${cov.vendoredInstructions.length} vendored instruction file(s), not reviewed for staleness` : '');
     console.log(`\n  ${c.dim}📑 Docs: ${tierLine} ${c.reset}${c.dim}(${cov.discovered} Markdown files)${c.reset}`);
     if (unclassN > 0) {
       // Calm by default — surface the COUNT every run (so non-coverage is never
@@ -1066,6 +1580,8 @@ export function runGuard(projectDir, config, flags) {
       }
     }
   }
+  const leftOut = excludedKindsLine(data.files?.kinds);
+  if (leftOut) console.log(`  ${c.dim}↪ ${leftOut}${c.reset}`);
   if (data.checkCoverage) {
     const counts = data.checkCoverage.counts;
     // Lead with how many validators actually checked. The passed/total figure
@@ -1112,7 +1628,7 @@ export function runGuard(projectDir, config, flags) {
   // here a few lines under "N documented claim(s) are unverified". A green
   // "628/628 passed" standing alone next to that count is the last misleading
   // surface, so the claims badge travels WITH it. The pass badge keeps its own
-  // colour: it reports gates that passed, which is true, and folding factual
+  // color: it reports gates that passed, which is true, and folding factual
   // verification into it would overload one number with two meanings.
   // An unknown count (--changed-only skips extraction; extraction can fail)
   // renders as `unknown`, never as nothing: an absent claims badge leaves the

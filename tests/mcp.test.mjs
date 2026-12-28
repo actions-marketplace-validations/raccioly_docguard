@@ -11,12 +11,13 @@
  * a 2s cap on a loaded runner.
  */
 
+import { makeTempDir } from './helpers/temp-dir.mjs';
 import { describe, it, before, after } from 'node:test';
 import { strict as assert } from 'node:assert';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { rmSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { tmpdir } from 'node:os';
+
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -98,7 +99,7 @@ describe('docguard mcp', () => {
   before(() => {
     // Minimal project fixture: a config is all guard needs to run (findings
     // about missing docs are expected — the contract shape is what's tested).
-    fixture = mkdtempSync(join(tmpdir(), 'docguard-mcp-'));
+    fixture = makeTempDir('docguard-mcp-');
     writeFileSync(join(fixture, '.docguard.json'), JSON.stringify({
       projectName: 'mcp-fixture',
       profile: 'starter',
@@ -142,7 +143,7 @@ describe('docguard mcp', () => {
     // The four navigation tools come from docguard.mcp-doc-tools.
     assert.deepEqual(
       tools.map((t) => t.name).sort(),
-      ['docguard_anchors', 'docguard_diagnose', 'docguard_doc_structure', 'docguard_docs_for_path', 'docguard_explain', 'docguard_guard', 'docguard_read_section', 'docguard_report', 'docguard_score', 'docguard_task_context', 'docguard_verify_claims', 'docguard_verify_evidence']
+      ['docguard_anchors', 'docguard_diagnose', 'docguard_doc_structure', 'docguard_docs_for_path', 'docguard_explain', 'docguard_guard', 'docguard_read_section', 'docguard_report', 'docguard_requirement', 'docguard_score', 'docguard_search_docs', 'docguard_task_context', 'docguard_verify_claims', 'docguard_verify_evidence']
     );
     for (const t of tools) {
       assert.ok(t.description, `${t.name} must have a description`);

@@ -18,36 +18,33 @@
  * destructive, and the Test-Spec validator already warns on them.
  *
  * Zero npm dependencies — pure Node.js built-ins.
+ *
+ * @implements docguard.file-kinds#FR-012 {scope=file} Walks through the shared walker or asks the shared classifier;
+ * a nested checkout is never walked.
  */
 
-import { existsSync, readFileSync, writeFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { c } from '../shared.mjs';
-import { shouldIgnore } from '../shared-ignore.mjs';
+import { c, headingsForId } from '../shared.mjs';
+import { labelContext } from '../shared-labels.mjs';
+import { relPosix, shouldIgnore, walkFiles } from '../shared-ignore.mjs';
 
 const TEST_SPEC_DOC = 'docs-canonical/TEST-SPEC.md';
 const CODE_EXT = /\.[cm]?[jt]sx?$/;
 const TEST_RE = /\.(test|spec)\.[cm]?[jt]sx?$/;
-const WALK_SKIP = new Set(['node_modules', 'dist', 'build', 'coverage', '.git', '.next', '__pycache__', '.venv', 'vendor']);
 
 // ── On-disk discovery ──────────────────────────────────────────────────────
 
 function walkCodeFiles(projectDir, config) {
   const out = [];
-  const visit = (absDir, relDir) => {
-    let entries;
-    try { entries = readdirSync(absDir, { withFileTypes: true }); } catch { return; }
-    for (const e of entries) {
-      if (e.name.startsWith('.')) continue;
-      if (WALK_SKIP.has(e.name)) continue;
-      const relPath = relDir ? `${relDir}/${e.name}` : e.name;
-      if (e.isDirectory()) { visit(resolve(absDir, e.name), relPath); continue; }
-      if (!CODE_EXT.test(e.name)) continue;
-      if (shouldIgnore(relPath, config)) continue;
-      out.push(relPath);
-    }
-  };
-  visit(resolve(projectDir), '');
+  // The shared walker: one list of build output and package caches, dot entries skipped, a nested checkout never
+  // entered (specs/100-file-kinds).
+  walkFiles(resolve(projectDir), (abs) => {
+    if (!CODE_EXT.test(abs)) return;
+    const relPath = relPosix(projectDir, abs);
+    if (shouldIgnore(relPath, config)) return;
+    out.push(relPath);
+  });
   return out;
 }
 
@@ -96,9 +93,17 @@ const splitRow = (line) => {
  * @returns {null | { headerLine, sepLine, sourceIdx, testIdxs, ncols, keep:string[],
  *                    removed:object[], ghostTests:object[], blockStart, blockEnd }}
  */
-function parseMapTable(content, projectDir) {
+function parseMapTable(content, projectDir, labels = null) {
   const sectionRe = /## (?:Service-to-Test Map|Source-to-Test Map)[\s\S]*?(?=\n## |$)/;
-  const m = sectionRe.exec(content);
+  let m = sectionRe.exec(content);
+  if (!m) {
+    // spec 104: the same section under a marker or an alias of `docs.language`.
+    const line = headingsForId(content, 'source-to-test-map', labels)[0];
+    if (line !== undefined) {
+      const index = content.split('\n').slice(0, line).reduce((n, l) => n + l.length + 1, 0);
+      m = { index, 0: /[\s\S]*?(?=\n## |$)/.exec(content.slice(index))[0] };
+    }
+  }
   if (!m) return null;
   const sectionStart = m.index;
   const sectionText = m[0];
@@ -173,7 +178,7 @@ function parseMapTable(content, projectDir) {
  * @returns {{ applicable:boolean, removed:object[], added:object[], ghostTests:object[], newContent:string|null, reason?:string }}
  */
 export function reconcileTestMap(content, projectDir, config) {
-  const parsed = parseMapTable(content, projectDir);
+  const parsed = parseMapTable(content, projectDir, labelContext(config));
   if (!parsed) {
     return { applicable: false, removed: [], added: [], ghostTests: [], newContent: null, reason: 'no Source-to-Test Map table found' };
   }

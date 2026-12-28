@@ -30,12 +30,12 @@ jobs:
           fetch-depth: 0 # Freshness needs the complete commit history.
           persist-credentials: false
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '20'
 
       - name: Install DocGuard
-        run: npm install --global --ignore-scripts docguard-cli@0.45.1
+        run: npm install --global --ignore-scripts docguard-cli@0.55.0
 
       - name: Run DocGuard
         shell: bash
@@ -83,7 +83,7 @@ jobs:
 
       - name: Upload Report
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: docguard-report
           path: |

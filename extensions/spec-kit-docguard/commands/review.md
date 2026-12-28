@@ -12,13 +12,13 @@ handoffs:
 
 # DocGuard Review
 
-Perform a read-only semantic review of canonical documentation against the
+Perform a read-only semantic review of canonical docs against the
 repository. Report evidence and recommendations; do not edit files.
 
 ## Running DocGuard
 
 Run `docguard` from PATH when it is installed. Otherwise run
-`npx --yes docguard-cli@0.45.1`, the release these instructions ship with, in its
+`npx --yes docguard-cli@0.55.0`, the release these instructions ship with, in its
 place. Every `docguard …` command below means one of the two.
 
 ## User Input
@@ -52,7 +52,7 @@ docguard verify --evidence --format json $ARGUMENTS
 docguard verify --semantic $ARGUMENTS
 ```
 
-2. Read the canonical documents and their cited code. Check architecture,
+2. Read the canonical docs and their cited code. Check architecture,
    schemas, security claims, test coverage, terminology, and cross-references.
 3. For every contradiction, identify whether approved documentation or current
    code owns the intended behavior. A mismatch can be a code regression.

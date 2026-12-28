@@ -1,20 +1,24 @@
+import { makeTempDir } from './helpers/temp-dir.mjs';
 import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, symlinkSync, readdirSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, symlinkSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
 const cli = fileURLToPath(new URL('../cli/docguard.mjs', import.meta.url));
-const template = readFileSync(new URL('../templates/ci/github-actions.yml', import.meta.url), 'utf8');
+// A workflow written where none existed is the template with the ratchet (docguard.lifecycle-visibility#FR-007).
+import { ratchetedWorkflow } from '../cli/commands/init.mjs';
+const plainTemplate = readFileSync(new URL('../templates/ci/github-actions.yml', import.meta.url), 'utf8');
+const template = ratchetedWorkflow(plainTemplate);
 const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
 describe('init CI scaffolder', () => {
   let dir, outside, target;
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), 'dg-ci-scaffold-'));
-    outside = mkdtempSync(join(tmpdir(), 'dg-ci-outside-'));
+    dir = makeTempDir('dg-ci-scaffold-');
+    outside = makeTempDir('dg-ci-outside-');
     target = join(dir, '.github/workflows/docguard.yml');
     writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'consumer', version: '9.8.7' }));
   });
@@ -58,7 +62,8 @@ describe('init CI scaffolder', () => {
       mkdirSync(join(dir, '.github/workflows'), { recursive: true });
       writeFileSync(target, original);
       success(init('--force'));
-      assert.equal(readFileSync(target, 'utf8'), template);
+      // Replacing an existing gate keeps the plain template: the ratchet is for a workflow written where none existed.
+      assert.equal(readFileSync(target, 'utf8'), plainTemplate);
       assert.equal(readFileSync(target + '.bak', 'utf8'), original);
     });
   }

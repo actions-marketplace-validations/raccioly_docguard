@@ -13,12 +13,13 @@
  * was started to serve. Every fixture is a temp tree; the server is the real
  * CLI over stdio and HTTP.
  */
+import { makeTempDir } from './helpers/temp-dir.mjs';
 import { describe, it, before, after } from 'node:test';
 import { strict as assert } from 'node:assert';
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, posix, win32 } from 'node:path';
-import { tmpdir } from 'node:os';
+
 import { fileURLToPath } from 'node:url';
 import { isWithinRoot } from '../cli/commands/mcp.mjs';
 import { notesSince } from './fixtures/changelog-notes.mjs';
@@ -32,7 +33,7 @@ after(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true });
 
 /** parent/{outside.md, app/{…, pkg/, link-out → parent, link-in → pkg}, app-other/} */
 function tree() {
-  const parent = mkdtempSync(join(tmpdir(), 'docguard-confine-'));
+  const parent = makeTempDir('docguard-confine-');
   dirs.push(parent);
   const app = join(parent, 'app');
   const write = (rel, text) => { mkdirSync(join(parent, rel, '..'), { recursive: true }); writeFileSync(join(parent, rel), text); };
@@ -211,7 +212,7 @@ describe('tools/list states the boundary (FR-006)', () => {
     const { app } = tree();
     const { byId } = stdio(app, [], [{ jsonrpc: '2.0', id: 1, method: 'tools/list' }]);
     const withDir = byId.get(1).result.tools.filter((t) => t.inputSchema.properties.projectDir);
-    assert.equal(withDir.length, 11);
+    assert.equal(withDir.length, 13);
     for (const t of withDir) {
       assert.match(t.inputSchema.properties.projectDir.description, /inside the directories this server serves/, t.name);
       assert.match(t.inputSchema.properties.projectDir.description, /relative to the served directory/, t.name);

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "docguard-cli"
-version = "0.45.1"
+version = "0.55.0"
 description = "The enforcement tool for Canonical-Driven Development (CDD). Audit, generate, and guard your project documentation. No Python dependencies (requires Node.js 18+)."
 readme = "README.md"
 license = { text = "MIT" }
@@ -39,3 +39,7 @@ docguard = "docguard_cli.wrapper:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["docguard_cli"]
+
+[tool.hatch.build.targets.sdist]
+# The explainer video and its poster are for GitHub readers, not for installs.
+exclude = ["docs/media"]

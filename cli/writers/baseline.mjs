@@ -27,9 +27,13 @@
 
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { resolveStatePath } from '../shared-state-paths.mjs';
 
 export const BASELINE_FILE = '.docguard.baseline.json';
+
+function resolveBaselinePath(projectDir) {
+  return resolveStatePath(projectDir, 'baseline').abs;
+}
 
 /**
  * Advisory text a validator appends to a finding's message, by finding code.
@@ -80,7 +84,7 @@ export function legacyFingerprint(f) {
  * a second appearance surfaces and gates.
  */
 export function loadBaseline(projectDir) {
-  const p = resolve(projectDir, BASELINE_FILE);
+  const p = resolveBaselinePath(projectDir);
   if (!existsSync(p)) return null;
   try {
     const data = JSON.parse(readFileSync(p, 'utf-8'));
@@ -139,6 +143,6 @@ export function saveBaseline(projectDir, findings) {
     count: Object.keys(fingerprints).length,
     fingerprints,
   };
-  writeFileSync(resolve(projectDir, BASELINE_FILE), JSON.stringify(doc, null, 2) + '\n');
+  writeFileSync(resolveBaselinePath(projectDir), JSON.stringify(doc, null, 2) + '\n');
   return Object.keys(fingerprints).length;
 }

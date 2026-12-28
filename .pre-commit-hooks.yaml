@@ -10,7 +10,7 @@
 #
 #     repos:
 #       - repo: https://github.com/raccioly/docguard
-#         rev: v0.45.1
+#         rev: v0.55.0
 #         hooks:
 #           - id: docguard-guard
 #
@@ -18,7 +18,7 @@
 #
 #     repos:
 #       - repo: https://github.com/raccioly/docguard
-#         rev: v0.45.1
+#         rev: v0.55.0
 #         hooks:
 #           - id: docguard-guard-full
 #
@@ -27,12 +27,17 @@
 #
 # Both hooks validate the project as a whole (docs vs code), so filenames are
 # never passed and the hooks always run (`pass_filenames: false` +
-# `always_run: true`).
+# `always_run: true`). Warnings (exit 2) do not block: `--warnings-exit-zero`
+# turns them into exit 0. (The hook `docguard init --with hooks` writes runs
+# plain `docguard guard` and lets exit 2 through itself; the result is the same.)
+# Errors (1) block both hooks. A check that examined nothing (4) blocks only
+# docguard-guard-full: `--changed-only` reads a subset of the validators, so it
+# never evaluates that rule.
 
 - id: docguard-guard
   name: DocGuard guard (changed-only)
   description: Fast doc-drift gate — validates only the docs/code touched in the working tree.
-  entry: docguard guard --changed-only --quiet
+  entry: docguard guard --changed-only --quiet --warnings-exit-zero
   language: node
   pass_filenames: false
   always_run: true
@@ -40,7 +45,7 @@
 - id: docguard-guard-full
   name: DocGuard guard (full)
   description: Full DocGuard validator run — every enabled validator, intended for the pre-push stage.
-  entry: docguard guard --quiet
+  entry: docguard guard --quiet --warnings-exit-zero
   language: node
   pass_filenames: false
   always_run: true

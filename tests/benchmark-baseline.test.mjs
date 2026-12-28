@@ -1,9 +1,11 @@
+import { makeTempDir } from './helpers/temp-dir.mjs';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { tmpdir } from 'node:os';
+
 import { spawnSync } from 'node:child_process';
+import { writeSubsetManifest } from './helpers/benchmark-subset.mjs';
 
 /**
  * @req docguard.precision-evidence-loop#FR-009
@@ -33,14 +35,14 @@ describe('reviewed baseline envelope', () => {
     assert.equal(baseline.review.measures, 'benchmark-precision');
     assert.equal(baseline.review.caveat, benchmarkCaveat(baseline.core.cases));
     assert.match(baseline.review.caveat, /not the probability that a finding in your repository is real/);
-    assert.match(baseline.review.caveat, /13 defect and 13 clean-control cases/);
+    assert.match(baseline.review.caveat, /32 defect and 32 clean-control cases/);
   });
 
   it('keeps its published metrics recomputable from its retained cases', () => {
     const baseline = committed();
     assert.deepEqual(baseline.core.metrics, calculateMetrics(baseline.core.cases));
     assert.equal(baseline.core.metrics.aggregate.precision, 1);
-    assert.deepEqual(baseline.core.metrics.aggregate.confidence95.precision, { lower: 0.771898, upper: 1 });
+    assert.deepEqual(baseline.core.metrics.aggregate.confidence95.precision, { lower: 0.895727, upper: 1 });
   });
 
   it('rejects a hand-edited ratio, a stale caveat, a missing measure, and the pre-provenance envelope', () => {
@@ -84,7 +86,7 @@ describe('reviewed baseline envelope', () => {
 
   it('derives the caveat from case counts so it cannot drift from the numbers it qualifies', () => {
     const cases = committed().core.cases.filter(item => item.split === 'development');
-    assert.match(benchmarkCaveat(cases), /^Benchmark precision on a deliberately balanced corpus of 6 defect and 6 clean-control cases across 6 repository groups and 6 causal families\./);
+    assert.match(benchmarkCaveat(cases), /^Benchmark precision on a deliberately balanced corpus of 24 defect and 24 clean-control cases across 24 repository groups and 24 causal families\./);
     assert.ok(benchmarkCaveat(cases).length <= 512);
     assert.deepEqual(benchmarkProvenance({ cases }), { measures: BASELINE_MEASURES, caveat: benchmarkCaveat(cases) });
   });
@@ -145,7 +147,7 @@ describe('baseline schema', () => {
 
 describe('benchmark run provenance', () => {
   it('refuses a legacy baseline before spending a run on it', t => {
-    const dir = mkdtempSync(join(tmpdir(), 'docguard-baseline-'));
+    const dir = makeTempDir('docguard-baseline-');
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const legacy = committed();
     delete legacy.$schema;
@@ -160,7 +162,7 @@ describe('benchmark run provenance', () => {
   });
 
   it('carries the caveat on every report and writes a validated candidate envelope', t => {
-    const dir = mkdtempSync(join(tmpdir(), 'docguard-baseline-'));
+    const dir = makeTempDir('docguard-baseline-');
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const target = join(dir, 'candidate.json');
     const written = spawnSync(process.execPath, [RUN, '--split', 'development', '--write-baseline', target], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
@@ -172,11 +174,51 @@ describe('benchmark run provenance', () => {
     assert.equal(candidate.review.status, 'candidate');
     assert.equal(candidate.review.caveat, benchmarkCaveat(report.core.cases));
 
-    const compared = spawnSync(process.execPath, [RUN, '--split', 'development', '--baseline', target], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+    // The candidate came from a run of the whole development split, which therefore covers every
+    // case the candidate holds. A fresh run over a few of those cases (two defect/control pairs)
+    // must compare clean against it; the cases it did not select are reported as out of selection,
+    // not as regressions. Re-running the whole split here would only repeat the run above.
+    assert.deepEqual(report.selection.caseIds, candidate.core.cases.map(item => item.id));
+    const subset = join(dir, 'subset');
+    mkdirSync(subset);
+    const ids = ['dev-js-security-control', 'dev-js-security-defect', 'dev-go-todo-control', 'dev-go-todo-defect'];
+    const manifest = writeSubsetManifest(subset, ids);
+    const compared = spawnSync(process.execPath, [RUN, '--manifest', manifest, '--split', 'development', '--baseline', target], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
     assert.equal(compared.status, 0, compared.stderr);
     const comparison = JSON.parse(compared.stdout).comparison;
     assert.equal(comparison.core.status, 'PASS');
-    assert.deepEqual(comparison.core.outOfSelection, []);
+    assert.deepEqual(comparison.core.regressions, []);
+    assert.deepEqual([...comparison.core.outOfSelection].sort(), candidate.core.cases.map(item => item.id).filter(id => !ids.includes(id)));
     assert.equal(comparison.baseline.review.measures, BASELINE_MEASURES);
+  });
+
+  it('--acknowledge-file moves a declared fixture correction out of the comparison and errors on an unreadable file', t => {
+    const dir = makeTempDir('docguard-baseline-');
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const baseline = committed();
+    const victim = baseline.core.cases.find(item => item.id === 'dev-generated-security-control');
+    assert.ok(victim, 'the committed baseline has the case this test rebaselines');
+    victim.sourceRevision = 'sha256:an-older-fixture';
+    const path = join(dir, 'older.json');
+    writeFileSync(path, JSON.stringify(baseline));
+    const notes = join(dir, 'notes.md');
+    writeFileSync(notes, 'Benchmark-Rebaselined: dev-generated-security-control \u2014 the fixture literal was replaced; no metric moved\n');
+    const options = { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 };
+    // The rebaselined case is the only case these runs need; they run it from a manifest holding it.
+    const subset = join(dir, 'subset');
+    mkdirSync(subset);
+    const manifest = writeSubsetManifest(subset, ['dev-generated-security-control']);
+    const selection = ['--manifest', manifest, '--split', 'development'];
+    const plain = spawnSync(process.execPath, [RUN, ...selection, '--baseline', path], options);
+    assert.equal(plain.status, 1);
+    assert.deepEqual(JSON.parse(plain.stdout).comparison.core.regressions.map(item => item.kind), ['case-evidence-changed']);
+    const acknowledged = spawnSync(process.execPath, [RUN, ...selection, '--baseline', path, '--acknowledge-file', notes], options);
+    assert.equal(acknowledged.status, 0, acknowledged.stderr);
+    const core = JSON.parse(acknowledged.stdout).comparison.core;
+    assert.equal(core.status, 'PASS');
+    assert.deepEqual(core.rebaselined.map(item => item.id), ['dev-generated-security-control']);
+    const missing = spawnSync(process.execPath, [RUN, ...selection, '--baseline', path, '--acknowledge-file', join(dir, 'absent.md')], options);
+    assert.equal(missing.status, 1);
+    assert.equal(JSON.parse(missing.stderr).status, 'ERROR');
   });
 });

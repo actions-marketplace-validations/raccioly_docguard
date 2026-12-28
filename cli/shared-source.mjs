@@ -17,42 +17,35 @@
 import { createRequire } from 'node:module';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { resolve, join, dirname, relative, extname } from 'node:path';
-import { shouldIgnore, isNonProductDir, isNonProductPath, walkFiles, isIgnoredDirEntry } from './shared-ignore.mjs';
+import { DEFAULT_IGNORE_DIRS as IGNORE_DIRS, shouldIgnore, isNonProductDir, isNonProductPath, walkFiles, isIgnoredDirEntry } from './shared-ignore.mjs';
+// The one shared build-output and package-cache set (specs/100-file-kinds): this module no longer keeps its own.
 import { pythonEnvNames } from './scanners/py-env.mjs';
+import { holdsOwnGit, isGeneratedFileName } from './shared-file-kind.mjs';
+import { HASH_COMMENT_EXTENSIONS, LANGUAGE_NAMES, SLASH_COMMENT_EXTENSIONS } from './shared-languages.mjs';
 
-const IGNORE_DIRS = new Set([
-  'node_modules', '.git', '.next', '.nuxt', 'dist', 'build', 'out',
-  'coverage', '.cache', '__pycache__', '.venv', 'vendor', '.turbo',
-  // Maven/Gradle/Cargo build output: compiled or generated, never authored.
-  'cdk.out', 'target', '.gradle',
-  // .NET/C intermediate output and Mix/dune/Sphinx output; a .NET `bin/` is
-  // skipped by isIgnoredDirEntry (docguard.coverage-followups#FR-002).
-  'obj', '_build',
-]);
 
-/** Extensions the env scan reads (docguard.fallback-language-coverage#FR-003). */
+/**
+ * Extensions the env scan reads (docguard.fallback-language-coverage#FR-003).
+ * LANGUAGE EXEMPTION (tests/language-registry.test.mjs): tied to the env-read patterns of `grepEnvUsage`; a language
+ * joins only with a pattern for how it reads the environment.
+ */
 export const CODE_EXTENSIONS = new Set([
   '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx',
   '.py', '.java', '.go', '.rs', '.rb', '.php',
   '.kt', '.kts', '.cs',
+  // C, C++, Objective-C and Objective-C++ (getenv), and Swift (ProcessInfo) — docguard.field-report-740-741#FR-008.
+  // LANGUAGE EXEMPTION (tests/language-registry.test.mjs): the languages grepEnvUsage has a read pattern for.
+  '.c', '.h', '.cc', '.cpp', '.cxx', '.hpp', '.hh', '.hxx', '.m', '.mm', '.swift',
 ]);
 
 /**
  * Source languages DocGuard reads without a syntax tree, by extension. Used to
  * NAME a coverage gap ("3 Go files"), so a reader learns which language was
  * read by pattern, or not read at all. JS/TS and Python are absent: they have
- * AST tiers. (docguard.fallback-language-coverage#FR-001/FR-004/FR-010)
+ * AST tiers. (docguard.fallback-language-coverage#FR-001/FR-004/FR-010) The
+ * names come from the one language registry (specs/107-language-registry).
  */
-export const LANGUAGE_NAMES = Object.freeze({
-  '.go': 'Go', '.java': 'Java', '.kt': 'Kotlin', '.kts': 'Kotlin', '.rb': 'Ruby',
-  '.rs': 'Rust', '.php': 'PHP', '.cs': 'C#', '.swift': 'Swift', '.scala': 'Scala',
-  '.ex': 'Elixir', '.exs': 'Elixir', '.dart': 'Dart', '.c': 'C', '.h': 'C',
-  '.cc': 'C++', '.cpp': 'C++', '.cxx': 'C++', '.hpp': 'C++', '.m': 'Objective-C',
-  '.mm': 'Objective-C', '.lua': 'Lua', '.clj': 'Clojure', '.hs': 'Haskell',
-  '.erl': 'Erlang', '.ml': 'OCaml', '.fs': 'F#', '.vb': 'Visual Basic',
-  '.groovy': 'Groovy', '.pl': 'Perl', '.cr': 'Crystal', '.nim': 'Nim', '.zig': 'Zig',
-  '.jl': 'Julia',
-});
+export { LANGUAGE_NAMES };
 
 const extOf = filePath => (String(filePath).match(/\.[^./\\]+$/) || [''])[0].toLowerCase();
 
@@ -101,11 +94,8 @@ export const MAX_SCAN_BYTES = 1_500_000;
 
 /** True for build artifacts / minified / generated / declaration files. */
 export function isGeneratedPath(p) {
-  const b = String(p);
-  return /\.min\.[cm]?js$/i.test(b)
-      || /\.(bundle|chunk)\.[cm]?jsx?$/i.test(b)
-      || /[.-]generated\.[a-z0-9]+$/i.test(b)
-      || /\.d\.ts$/i.test(b);
+  // The file-name rules are the `generated` kind's (specs/100-file-kinds).
+  return isGeneratedFileName(p);
 }
 
 /**
@@ -312,8 +302,9 @@ export function findDockerManifest(projectDir, config = {}) {
   return null;
 }
 
-const HASH_COMMENT_EXTS = new Set(['.py', '.rb', '.php', '.sh']);
-const SLASH_COMMENT_EXTS = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.go', '.rs', '.java', '.php', '.kt', '.kts', '.cs', '.scala']);
+// Comment families come from the language registry (specs/107-language-registry).
+const HASH_COMMENT_EXTS = HASH_COMMENT_EXTENSIONS;
+const SLASH_COMMENT_EXTS = SLASH_COMMENT_EXTENSIONS;
 
 /**
  * Classify every character of `content` as code (0), string-literal (1), or
@@ -353,11 +344,23 @@ function classifyChars(content, ext) {
       if (i < n) { kind[i++] = 1; if (i < n) kind[i++] = 1; if (i < n) kind[i++] = 1; }
       continue;
     }
+    if (ch === "'" && ext === '.rs') {
+      // In Rust `'a` / `'static` are lifetimes, not unclosed char literals; only
+      // short `'x'`, `'\n'`, `'\x7f'`, `'\u{10FFFF}'` forms are char literals.
+      const m = /^'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\}|.)|[^'\\\n])'/.exec(content.slice(i, i + 16));
+      if (m) {
+        for (let k = 0; k < m[0].length; k++) kind[i++] = 1;
+        continue;
+      }
+      kind[i++] = 0;
+      continue;
+    }
     if (ch === '"' || ch === "'" || ch === '`') {
       const q = ch;
+      const rawBacktick = q === '`' && ext === '.go';
       kind[i++] = 1; // opening quote
       while (i < n && content[i] !== q) {
-        if (content[i] === '\\') { kind[i++] = 1; if (i < n) kind[i++] = 1; continue; }
+        if (!rawBacktick && content[i] === '\\') { kind[i++] = 1; if (i < n) kind[i++] = 1; continue; }
         if (content[i] === '\n' && q !== '`') break; // unterminated single-line string — bail
         kind[i++] = 1;
       }
@@ -389,6 +392,40 @@ const RUNNER_ENV_VARS = new Set([
   'VITEST', 'CI', 'JEST_WORKER_ID', 'AWS_SESSION_TOKEN', 'AWS_EXECUTION_ENV',
 ]);
 const RUNNER_ENV_PREFIXES = ['GITHUB_', 'RUNNER_', 'VITEST_', 'JEST_', 'CIRCLE_', 'GITLAB_CI'];
+
+/**
+ * Operating-system variables: set by the OS, the shell or the terminal, never
+ * by the application's deployer. No sane application documents PATH or HOME as
+ * its configuration, so the environment checks skip them on BOTH sides: in the
+ * documentation (a prose mention is not a definition) and in code (a read is
+ * not undocumented configuration). One list for the Environment validator and
+ * `docguard diff` (docguard.native-trial-fixes#FR-002).
+ *
+ * Rule of thumb for inclusion: would a sane app read this name and treat it as
+ * app config? If yes, it is NOT a system var. NODE_ENV / CI / GITHUB_* were
+ * here once and were removed in v0.17.1, because apps do read them as config.
+ */
+export const SYSTEM_ENV_VARS = Object.freeze(new Set([
+  // POSIX shell / OS
+  'PATH', 'HOME', 'USER', 'USERNAME', 'SHELL', 'PWD', 'OLDPWD',
+  'TMPDIR', 'TEMP', 'TMP',
+  // Locale
+  'LANG', 'LC_ALL', 'LC_CTYPE', 'LC_MESSAGES', 'TZ',
+  // Terminal / interactive
+  'EDITOR', 'VISUAL', 'PAGER', 'TERM', 'COLORTERM',
+  // SSH / Display
+  'DISPLAY', 'SSH_AUTH_SOCK', 'SSH_CONNECTION', 'SSH_TTY',
+  // XDG base directory spec
+  'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_RUNTIME_DIR',
+]));
+
+/**
+ * True when `name` is an operating-system variable (SYSTEM_ENV_VARS).
+ * @implements docguard.native-trial-fixes#FR-002
+ */
+export function isSystemEnvVar(name) {
+  return SYSTEM_ENV_VARS.has(name);
+}
 
 /** True when `name` is a runner/CI/SDK-injected var, not product config. */
 export function isRunnerEnvVar(name) {
@@ -466,7 +503,7 @@ export function isPagesProject(dir) {
     for (const e of entries) {
       if (e.name === 'node_modules' || e.name.startsWith('.')) continue;
       const p = join(d, e.name);
-      if (e.isDirectory()) { if (walk(p, depth + 1)) return true; continue; }
+      if (e.isDirectory()) { if (!holdsOwnGit(p) && walk(p, depth + 1)) return true; continue; }
       if (!e.isFile() || !/\.(?:[cm]?[jt]s|[jt]sx)$/.test(e.name) || /\.d\.[cm]?ts$/.test(e.name)) continue;
       if (++seen > 500) return false;
       let text = '';
@@ -952,6 +989,11 @@ export function grepEnvUsage(projectDir, config = {}, options = {}) {
     // Laravel's env() helper, the idiomatic read in its config/*.php files.
     { exts: ['.php'], re: new RegExp(`(?<![\\w$>:])env\\s*\\(\\s*['"]${NAME}['"]`, 'g') },
     { exts: ['.rs'], re: new RegExp(`\\benv::var(?:_os)?\\s*\\(\\s*"${NAME}"`, 'g') },
+    // C, C++, Objective-C and Objective-C++: getenv, std::getenv, secure_getenv (docguard.field-report-740-741#FR-008).
+    // LANGUAGE EXEMPTION (tests/language-registry.test.mjs): the files this one read pattern applies to.
+    { exts: ['.c', '.h', '.cc', '.cpp', '.cxx', '.hpp', '.hh', '.hxx', '.m', '.mm'], re: new RegExp(`(?<![\\w$])(?:std::)?(?:secure_)?getenv\\s*\\(\\s*"${NAME}"`, 'g') },
+    // Swift: ProcessInfo.processInfo.environment["X"].
+    { exts: ['.swift'], re: new RegExp(`\\bProcessInfo\\.processInfo\\.environment\\s*\\[\\s*"${NAME}"\\s*\\]`, 'g') },
   ];
   // Vite injects these at build time; they are not user-set env vars.
   const VITE_INTRINSICS = new Set(['DEV', 'PROD', 'MODE', 'BASE_URL', 'SSR']);
@@ -1081,6 +1123,8 @@ export function grepEnvUsage(projectDir, config = {}, options = {}) {
       // v0.26: skip test/fixture dirs in env detection. The parent path lets a
       // package segment (`src/main/java/com/example`) through (FR-006).
       if (e.isDirectory() && isNonProductDir(e.name, config, relative(projectDir, dir).replace(/\\/g, '/'))) continue;
+      // Another project's checkout is not this project's environment (specs/100-file-kinds).
+      if (e.isDirectory() && holdsOwnGit(full)) continue;
       if (e.isDirectory()) walk(full, onlyExts);
       else if (e.isFile()) visit(full, onlyExts);
     }

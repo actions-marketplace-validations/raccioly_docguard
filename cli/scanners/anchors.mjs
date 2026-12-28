@@ -27,13 +27,15 @@
  */
 
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
+import { dirname, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { buildIgnoreFilter, compileGlob, relPosix, walkFiles } from '../shared-ignore.mjs';
 import { fileContentAtRev, listTrackedFiles } from '../shared-git.mjs';
 import { requirementPatterns } from '../shared-requirements.mjs';
 import { openAnchorCache, contentSha } from './anchor-cache.mjs';
-import { ANCHOR_LOCK_PATH, GITATTRIBUTES_LINE, gitattributesDeclaresUnion, readAnchorLock } from './anchor-lock.mjs';
+import { ANCHOR_LOCK_PATH, GITATTRIBUTES_LINE, MERGE_COMMAND, gitattributesDeclaresUnion, gitattributesLineFor, newestEntry, readAnchorLock } from './anchor-lock.mjs';
+import { resolveStatePath } from '../shared-state-paths.mjs';
 import { FILE_TIER, importSettings, orphanCandidates, pythonCandidateLines, resolveFileAnchors, tagHint, volatileLinesFor } from './anchor-tags.mjs';
 import { BABEL_TIER, V1_PREFIX, dg1 } from './fingerprint.mjs';
 import { PATTERN_ALGO, languageOf } from './pattern-lexer.mjs';
@@ -45,6 +47,7 @@ import { loadTestguardEvidence, structuredHint, testStatus } from './testguard-e
 import { collectRequirementIds } from './requirement-docs.mjs';
 import { readRetirementManifest } from './retirement-manifest.mjs';
 import { buildImportGraph, reverseImportAncestors, reverseImportIndex } from './import-graph.mjs';
+import { LEXER_BY_EXTENSION, SCRIPT_EXTENSIONS, languageFor } from '../shared-languages.mjs';
 
 export { ANCHOR_LOCK_PATH };
 export const ANCHOR_ALGO = 1;
@@ -85,7 +88,9 @@ export function isFailingProblem(problem, policy) {
     && problem.reviewedState === 'reviewed';
 }
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
-const SOURCE_EXT = /\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|kts|rb|php|sh|cs|swift|c|h|cc|cpp|cxx|hh|hpp|hxx|ya?ml)$/i;
+// One language list for every scanner (specs/107-language-registry): the languages a pattern-tier lexer reads,
+// plus scripts and YAML, whose comments the hash reader takes.
+const SOURCE_EXT = new RegExp(`\\.(?:${[...Object.keys(LEXER_BY_EXTENSION), ...SCRIPT_EXTENSIONS.map(e => e.slice(1)), 'yml', 'yaml'].sort((a, b) => b.length - a.length).map(e => e.replace(/[+]/g, '\\+')).join('|')})$`, 'i');
 
 /** Percent-encode the two characters that would break a `|`-joined key. */
 export const encodeKeyPart = part => String(part).replaceAll('%', '%25').replaceAll('|', '%7C');
@@ -107,7 +112,7 @@ export function requirementFingerprint(block) {
 
 /** True when the project opted in: a committed lock, or `anchors.enabled`. */
 export function anchorsActivated(projectDir, config = {}) {
-  return existsSync(resolve(projectDir, ANCHOR_LOCK_PATH)) || config.anchors?.enabled === true;
+  return resolveStatePath(projectDir, 'anchorLock').exists || config.anchors?.enabled === true;
 }
 
 /**
@@ -125,8 +130,41 @@ function withVolatile(source, request) {
   return volatile.size ? { ...request, volatile: [...volatile].sort((a, b) => a - b) } : request;
 }
 
-const EXTRACTOR_MODULES = ['./anchor-tags.mjs', './anchors.mjs', './pattern-lexer.mjs', './py-anchors.mjs', './fingerprint.mjs',
-  './ts-decls.mjs', './ts-anchors.mjs', './ts-anchors-child.mjs', './js-ast.mjs', '../shared-requirements.mjs'];
+const EXTRACTOR_ENTRY_POINTS = Object.freeze(['./anchors.mjs', './ts-anchors-child.mjs']);
+
+function collectExtractorModules() {
+  const baseDir = dirname(fileURLToPath(import.meta.url));
+  const seen = new Set();
+  const queue = EXTRACTOR_ENTRY_POINTS.map(entry => resolve(baseDir, entry));
+  const staticRe = /(?:^|[;\n])\s*(?:import|export)\s+(?:[^;'"]*?\s+from\s+)?['"](\.[^'"]+\.mjs)['"]/g;
+  const dynamicRe = /(?:import\(\s*|new\s+URL\(\s*)['"](\.[^'"]+\.mjs)['"]/g;
+  while (queue.length > 0) {
+    const abs = queue.shift();
+    if (seen.has(abs)) continue;
+    let src;
+    try {
+      if (!existsSync(abs) || !statSync(abs).isFile()) continue;
+      src = readFileSync(abs, 'utf8');
+    } catch { continue; }
+    seen.add(abs);
+    const cleaned = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^[ \t]*\/\/.*$/gm, '');
+    for (const re of [staticRe, dynamicRe]) {
+      re.lastIndex = 0;
+      for (const m of cleaned.matchAll(re)) {
+        const next = resolve(dirname(abs), m[1]);
+        if (!seen.has(next)) queue.push(next);
+      }
+    }
+  }
+  return [...seen]
+    .map(abs => {
+      const rel = relative(baseDir, abs).split(sep).join('/');
+      return rel.startsWith('.') ? rel : `./${rel}`;
+    })
+    .sort();
+}
+
+export const EXTRACTOR_MODULES = Object.freeze(collectExtractorModules());
 let extractorHash = null;
 function extractorIdentity() {
   if (!extractorHash) {
@@ -137,6 +175,13 @@ function extractorIdentity() {
   return extractorHash;
 }
 
+/**
+ * Files `specify extension add` installed: a copy of another project's
+ * package, whose tags cite that project's specs, not this one's.
+ * @implements docguard.requirement-anchors#FR-044
+ */
+const INSTALLED_EXTENSION = /^\.specify\/extensions\//;
+
 function candidateFiles(projectDir, config) {
   const ignored = buildIgnoreFilter(config.ignore || []);
   let files = listTrackedFiles(projectDir);
@@ -146,8 +191,18 @@ function candidateFiles(projectDir, config) {
     walkFiles(projectDir, abs => { files.push(relPosix(projectDir, abs)); });
   }
   return files
-    .filter(rel => SOURCE_EXT.test(rel) && !isTestSource(rel) && !ignored(rel))
+    .filter(rel => SOURCE_EXT.test(rel) && !isTestSource(rel) && !INSTALLED_EXTENSION.test(rel) && !ignored(rel))
     .sort();
+}
+
+/**
+ * Tracked code files (per the language registry) that the anchor scanner has no lexer for.
+ * @implements docguard.field-report-740-741#FR-007
+ */
+function unreadCodeFiles(projectDir, config) {
+  const ignored = buildIgnoreFilter(config.ignore || []);
+  const files = listTrackedFiles(projectDir) || [];
+  return files.filter(rel => !SOURCE_EXT.test(rel) && languageFor(rel)?.kind === 'code' && !isTestSource(rel) && !INSTALLED_EXTENSION.test(rel) && !ignored(rel)).sort();
 }
 
 function readSource(projectDir, rel) {
@@ -228,7 +283,9 @@ export function computeLinks(projectDir, config = {}, options = {}) {
   const ts = prepareTreeSitter(projectDir, config, { manifest: options.treeSitterManifest });
   // The requirement patterns decide which comment text is a tag, so they are part of it too.
   const patternIdentity = dg1(patterns.map(p => `${p.source}/${p.flags}`).join('\n')).slice(-16);
-  const identity = `anchors-v${ANCHOR_ALGO}|${V1_PREFIX}|pattern@${PATTERN_ALGO}|${BABEL_TIER}|${pyTier || 'no-python'}|code:${extractorIdentity()}|req:${patternIdentity}${importIdentity}${ts.ok ? `|${ts.tier}` : ''}`;
+  // docguard.ignore-macros#FR-004: the blanked macro names change what a C or C++ file parses to; absent, the identity is as before.
+  const macroIdentity = ts.ok && ts.ignoreMacros?.length ? `|macros:${dg1(ts.ignoreMacros.join('\n')).slice(-16)}` : '';
+  const identity = `anchors-v${ANCHOR_ALGO}|${V1_PREFIX}|pattern@${PATTERN_ALGO}|${BABEL_TIER}|${pyTier || 'no-python'}|code:${extractorIdentity()}|req:${patternIdentity}${importIdentity}${ts.ok ? `|${ts.tier}` : ''}${macroIdentity}`;
   const cache = openAnchorCache(projectDir, { identity, noCache: options.noCache, env: options.env });
   const index = requirementIndex(projectDir, config, patterns);
 
@@ -245,6 +302,17 @@ export function computeLinks(projectDir, config = {}, options = {}) {
     const content = bytes.toString('utf8');
     if (!hint.test(content)) continue;
     sources.push({ rel, content, sha: contentSha(bytes) });
+  }
+  // docguard.field-report-740-741#FR-007: a tagged file in a code language no lexer here reads is said, never
+  // dropped. Grouped by language, so one finding names the language and its files.
+  const unread = new Map();
+  if (!atRevision) {
+    for (const rel of unreadCodeFiles(projectDir, config)) {
+      const bytes = readSource(projectDir, rel);
+      if (!bytes || !hint.test(bytes.toString('utf8'))) continue;
+      const language = languageFor(rel)?.name || 'an unknown language';
+      unread.set(language, [...(unread.get(language) || []), rel]);
+    }
   }
 
   // 2. Cache hits answer directly; Python misses go through ONE interpreter run.
@@ -282,6 +350,10 @@ export function computeLinks(projectDir, config = {}, options = {}) {
   // 3. Links, requirement resolution, statement identities, problems.
   const links = [];
   const problems = [];
+  for (const [language, files] of unread) {
+    problems.push({ code: 'ANC012', file: files[0], line: null, tier: 'not-applicable', confidence: 'high',
+      message: `${files.length} ${language} file${files.length === 1 ? '' : 's'} carr${files.length === 1 ? 'ies' : 'y'} requirement tags that docguard anchors does not read (${files.slice(0, 3).join(', ')}${files.length > 3 ? ', …' : ''}): no lexer for ${language}, so these links are not checked` });
+  }
   const files = [];
   const seen = new Set();
   const targets = new Map();
@@ -408,6 +480,54 @@ export function compareEntry(entry, link) {
   return { verdict: 'suspect', side: !codeSame && !reqSame ? 'both' : !codeSame ? 'code' : 'requirement', tierChanged: !sameTier };
 }
 
+/**
+ * Which of several lines for one link stands (docguard.anchor-lock-merge#FR-002).
+ * A line matches when `compareEntry` finds the link as it was when recorded:
+ * the exact fingerprints at the same tier, the floor when the tier changed. The
+ * newest matching line stands (newest `date`, then last in file order); with
+ * none matching, the newest line stands and the link is suspect as one stale
+ * entry would be. A line this version cannot compare never beats one it can.
+ *
+ * @implements docguard.anchor-lock-merge#FR-002
+ */
+export function resolveEntry(candidates, link) {
+  if (candidates.length === 1) return candidates[0];
+  const matching = candidates.filter(entry => {
+    const verdict = compareEntry(entry, link).verdict;
+    return verdict !== 'suspect' && verdict !== 'unverifiable';
+  });
+  return newestEntry(matching.length ? matching : candidates);
+}
+
+/**
+ * The lock's link entries, one per key, with every key that has several lines
+ * resolved against the link as it is now. A key with no current link keeps the
+ * reader's choice (newest `date`, then file order).
+ */
+export function resolveLockLinks(lock, linksByKey) {
+  const out = new Map(lock.links);
+  for (const [key, candidates] of lock.variants) {
+    if (lock.dispositions.has(key)) continue; // no fingerprints to compare
+    const link = linksByKey.get(key);
+    if (link) out.set(key, resolveEntry(candidates, link));
+  }
+  return out;
+}
+
+/**
+ * The lock as every writer must see it (docguard.anchor-lock-merge#FR-003):
+ * one entry per key, duplicates resolved against the current links. The links
+ * are computed afresh (never from the cache) and only when a key has several
+ * lines.
+ * @implements docguard.anchor-lock-merge#FR-003
+ */
+export function readResolvedLock(projectDir, config = {}) {
+  const lock = readAnchorLock(projectDir);
+  if (lock.error || lock.variants.size === 0) return { ...lock, resolved: lock.links };
+  const current = computeLinks(projectDir, config, { noCache: true }).links;
+  return { ...lock, resolved: resolveLockLinks(lock, new Map(current.map(l => [l.key, l]))) };
+}
+
 const describeLink = l => `${l.requirement} → ${l.file}${l.scope === 'file' ? '' : ` ${l.anchor}`}`;
 
 /**
@@ -420,20 +540,20 @@ export function computeAnchorStatus(projectDir, config = {}, options = {}) {
   const lock = readAnchorLock(projectDir);
   const problems = [...base.problems];
   const notes = [];
-  const lockSummary = { path: ANCHOR_LOCK_PATH, exists: lock.exists, entries: lock.links.size, error: lock.error, conflicts: lock.conflicts.length };
+  const lockSummary = { path: ANCHOR_LOCK_PATH, exists: lock.exists, entries: lock.links.size, error: lock.error, conflicts: lock.conflicts.length, duplicateLines: lock.collapsed, resolvedKeys: lock.variants.size };
   if (lock.error) {
     problems.push({ code: 'ANC005', file: ANCHOR_LOCK_PATH, line: null, tier: 'file', confidence: 'high', message: lock.error });
     return { ...base, problems, lock: lockSummary, lost: [], notes,
       links: base.links.map(l => ({ ...l, state: 'unverifiable', reason: 'the anchor lock cannot be read' })) };
   }
   if (lock.exists && !gitattributesDeclaresUnion(projectDir)) {
-    notes.push(`.gitattributes does not declare the anchor lock merge=union, so two branches that review links can conflict. Add the line \`${GITATTRIBUTES_LINE}\`, or run \`docguard anchors accept … --gitattributes\`.`);
+    notes.push(`.gitattributes does not declare the anchor lock merge=union, so two branches that review links can conflict. Add the line \`${gitattributesLineFor(projectDir)}\`, or run \`docguard anchors accept … --gitattributes\`.`);
   }
-  if (lock.exists) notes.push('DocGuard records reasons and bulk flags but authenticates nobody: require human review of .docguard-anchor-lock.jsonl through CODEOWNERS.');
-  const conflicted = new Set(lock.conflicts.map(c => c.key));
-  for (const c of lock.conflicts) {
-    problems.push({ code: 'ANC009', file: ANCHOR_LOCK_PATH, line: c.lines[0], tier: 'file', confidence: 'high',
-      message: `${ANCHOR_LOCK_PATH} records ${c.key} on lines ${c.lines.join(' and ')} with different content (usually a union merge of two reviews); the link is treated as unreviewed until it is accepted again` });
+  if (lock.exists) notes.push('DocGuard records reasons and bulk flags but authenticates nobody: require human review of .docguard/anchor-lock.jsonl (or .docguard-anchor-lock.jsonl) through CODEOWNERS.');
+  // A key with several lines is resolved against the link as it is now; a duplicate is never a finding.
+  const lockEntries = resolveLockLinks(lock, new Map(base.links.map(l => [l.key, l])));
+  if (lock.collapsed > 0) {
+    notes.push(`${ANCHOR_LOCK_PATH} holds ${lock.collapsed} duplicate line(s) left by a union merge; they are resolved when read, and \`${MERGE_COMMAND}\` (or the next \`docguard anchors accept\`) writes one line per link.`);
   }
   const current = new Set(base.links.map(l => l.key));
   const links = base.links.map(link => {
@@ -442,8 +562,7 @@ export function computeAnchorStatus(projectDir, config = {}, options = {}) {
         message: `@${link.verb} at ${link.file}:${link.tagLine} cites ${link.requirement}, a requirement of a retired or superseded spec; point it at the requirement that replaced it, or remove it` });
       return { ...link, state: 'retired-target' };
     }
-    if (conflicted.has(link.key)) return { ...link, state: 'suspect', side: 'conflict' };
-    const entry = lock.links.get(link.key);
+    const entry = lockEntries.get(link.key);
     // FR-038: OpenFastTrace's "outdated": the tag covers an older revision than the mapping expects.
     if (link.imported?.outdated) {
       const { revision, expected } = link.imported.outdated;
@@ -488,7 +607,7 @@ export function computeAnchorStatus(projectDir, config = {}, options = {}) {
     unreviewedByCode.set(k, [...(unreviewedByCode.get(k) || []), l]);
   }
   const claims = new Map(); // candidate key → lost entry keys that point at it
-  const orphaned = [...lock.links].filter(([key]) => !current.has(key));
+  const orphaned = [...lockEntries].filter(([key]) => !current.has(key));
   for (const [key, entry] of orphaned) {
     const candidates = unreviewedByCode.get(`${entry.requirement}\u0000${entry.code}`) || [];
     if (candidates.length === 1) claims.set(candidates[0].key, [...(claims.get(candidates[0].key) || []), key]);
@@ -499,7 +618,7 @@ export function computeAnchorStatus(projectDir, config = {}, options = {}) {
     movedTo.set(oldKeys[0], links.find(l => l.key === candidateKey));
   }
   for (const [oldKey, target] of movedTo) {
-    const entry = lock.links.get(oldKey);
+    const entry = lockEntries.get(oldKey);
     const index = links.indexOf(target);
     links[index] = { ...target, state: 'moved', entry, reviewedState: entry.state, movedFrom: oldKey };
     const unreviewedNote = problems.findIndex(p => p.code === 'ANC004' && p.file === target.file && p.line === target.tagLine && p.message.startsWith(target.requirement));
@@ -507,7 +626,7 @@ export function computeAnchorStatus(projectDir, config = {}, options = {}) {
     notes.push(`${target.requirement} moved from ${entry.file}${entry.scope === 'file' ? '' : ` ${entry.anchor}`} to ${target.file}${target.scope === 'file' ? '' : ` ${target.anchor}`} with its code unchanged; its ${entry.state} review carries over until the next accept rewrites the key.`);
   }
   const lost = [];
-  for (const [key, entry] of lock.links) {
+  for (const [key, entry] of lockEntries) {
     if (current.has(key) || movedTo.has(key)) continue;
     const exists = base.requirements?.has(entry.requirement);
     const retired = !exists && base.retired?.has(entry.requirement);
@@ -523,18 +642,18 @@ export function computeAnchorStatus(projectDir, config = {}, options = {}) {
   for (const l of [...links, ...lost]) byState[l.state] = (byState[l.state] || 0) + 1;
   const baselined = byState.baselined || 0;
   const summary = { ...base.summary, byState, baselinedShare: links.length ? Number((baselined / links.length).toFixed(3)) : 0 };
-  return { ...base, links, lost, problems, lock: lockSummary, notes, summary };
+  return { ...base, links, lost, problems, lock: lockSummary, lockEntries, notes, summary };
 }
 
 /** A code-side suspect: the anchored code changed since its review (FR-032). */
 const isCodeSuspect = link => link.state === 'suspect' && (link.side === 'code' || link.side === 'both');
 
 /** Every test reference (`@req`, `@covers`, a test label) per requirement identity. */
-function testReferences(projectDir, config, index) {
+export function testReferences(projectDir, config, index) {
   const patterns = requirementPatterns(config);
   const files = listTrackedFiles(projectDir) || (() => { const out = []; walkFiles(projectDir, abs => { out.push(relPosix(projectDir, abs)); }); return out; })();
   const ignored = buildIgnoreFilter(config.ignore || []);
-  const refs = scanTestFilesForReferences(projectDir, files.filter(f => !ignored(f)), patterns);
+  const refs = scanTestFilesForReferences(projectDir, files.filter(f => !INSTALLED_EXTENSION.test(f) && !ignored(f)), patterns);
   const byRequirement = new Map();
   for (const [key, list] of resolveRequirementReferences(index.definitions, refs, index.retired)) {
     const def = index.definitions.get(key);

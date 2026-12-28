@@ -2,6 +2,13 @@
   "projectName": "docguard",
   "version": "0.6",
   "profile": "enterprise",
+  "enforcement": "strict",
+  "specs": {
+    "approvers": {
+      "approve": ["person"],
+      "complete": ["person", "agent"]
+    }
+  },
   "projectType": "cli",
   "requiredFiles": {
     "canonical": [
@@ -68,8 +75,9 @@
         "glob": "cli/commands/*.mjs",
         "extract": "basename-no-ext",
         "ignore": [
-          "agents", "hooks", "ci", "badge", "llms", "publish",
-          "setup", "impact", "sync-tests", "generate-as-built"
+          "agents", "hooks", "ci", "badge", "llms", "publish", "glossary",
+          "setup", "impact", "sync-tests", "generate-as-built",
+          "memory-aidlc", "score-dora"
         ],
         "docs": ["README.md"],
         "section": "Usage"

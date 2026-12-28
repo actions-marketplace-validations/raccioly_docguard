@@ -14,13 +14,16 @@
  * @implements docguard.coverage-followups#FR-010
  */
 
+import { newSpecRoot } from '../shared-spec-roots.mjs';
 import { existsSync, rmdirSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import { c } from '../shared.mjs';
 import { patternFallbackAdvice } from '../shared-source.mjs';
+import { labelContext } from '../shared-labels.mjs';
 import { areaTests, collectAreaFacts, factsTier, nextFeatureDir, renderAsBuiltSpec, resolveArea, slugFor } from '../scanners/as-built.mjs';
 import { projectSpecRegistry, SPEC_REGISTRY_PATH } from '../scanners/spec-registry.mjs';
 import { commitFileTransaction } from '../writers/file-transaction.mjs';
+import { resolveStatePath } from '../shared-state-paths.mjs';
 
 const SPEC_ID_RE = /^[a-z0-9][a-z0-9._-]{2,127}$/;
 
@@ -45,12 +48,15 @@ export function runGenerateAsBuilt(projectDir, config, flags) {
   if (facts.length === 0) return fail(`No deterministic facts (routes, exports, environment variables, entities) found under ${area.rel}; nothing to anchor an as-built spec on.`);
 
   const slug = slugFor(area.rel);
-  const dirName = nextFeatureDir(projectDir, slug);
+  // docguard.spec-roots#FR-006: `specs/` unless specKit.newSpecRoot names one of the roots.
+  const target = newSpecRoot(projectDir, config);
+  if (target.problem) return fail(target.problem);
+  const dirName = nextFeatureDir(projectDir, slug, new Date(), target.rel);
   const specId = flags.id || defaultSpecId(config, projectDir, slug);
   if (!SPEC_ID_RE.test(specId)) return fail(`Invalid spec ID ${JSON.stringify(specId)} (lowercase letters, digits, dots, underscores, hyphens; 3-128 chars).`);
   const title = `As-built: ${area.rel}`;
-  const content = renderAsBuiltSpec({ title, specId, areaRel: area.rel, facts, tests, dirName, date: new Date().toISOString().slice(0, 10) });
-  const specPath = `specs/${dirName}/spec.md`;
+  const content = renderAsBuiltSpec({ title, specId, areaRel: area.rel, facts, tests, dirName, date: new Date().toISOString().slice(0, 10), labels: labelContext(config) });
+  const specPath = `${target.rel}/${dirName}/spec.md`;
   // Which analyzer read the route and entity facts: a candidate the pattern
   // fallback could not see is missing, so the result says so
   // (docguard.python-extraction#FR-013).
@@ -75,7 +81,7 @@ export function runGenerateAsBuilt(projectDir, config, flags) {
     // One transaction: the registry can only be projected once the spec is on
     // disk, so its write runs inside the spec transaction's validation. A
     // failure there rolls back both files (Constitution VI; no plain write).
-    const registryPath = resolve(projectDir, SPEC_REGISTRY_PATH);
+    const registryPath = resolveStatePath(projectDir, 'specs').abs;
     try {
       commitFileTransaction([{ path: abs, content }], {
         validate: () => {
@@ -84,7 +90,7 @@ export function runGenerateAsBuilt(projectDir, config, flags) {
           if (projection.issues.length || !entry) {
             throw new Error(projection.issues.map(i => i.message).join(' ') || `The new spec ${specId} did not register.`);
           }
-          // Current behaviour, living document, not yet reviewed by a human.
+          // Current behavior, living document, not yet reviewed by a human.
           entry.reviewed.lifecycle.delivery = 'implemented';
           entry.reviewed.lifecycle.persistenceModel = 'living';
           entry.reviewed.lifecycle.origin = 'as_built';

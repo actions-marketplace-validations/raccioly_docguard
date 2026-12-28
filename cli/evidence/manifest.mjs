@@ -8,6 +8,7 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { createEvidenceReader } from '../scanners/semantic-claims.mjs';
 import { PYTHON_SYMBOL_RE } from './python-literal.mjs';
+import { resolveStatePath } from '../shared-state-paths.mjs';
 
 export const EVIDENCE_MANIFEST_PATH = '.docguard-evidence.json';
 export const EVIDENCE_SCHEMA_URL = 'https://raccioly.github.io/docguard/schemas/docguard-evidence.schema.json';
@@ -19,6 +20,7 @@ const ID_RE = /^[a-z0-9][a-z0-9._-]{2,127}$/;
 const HASH_RE = /^sha256:[0-9a-f]{64}$/;
 const VALUE_PREDICATES = new Set(['equals', 'set-equals', 'count-equals']);
 const REPORT_ADAPTERS = new Set(['oasdiff', 'buf']);
+const NATIVE_SOURCE_RE = /\.(?:c|h|cc|cpp|cxx|hpp|hh|hxx)$/;
 
 function issue(message, declarationId = null) {
   return { code: 'invalid-manifest', message, declarationId };
@@ -102,6 +104,20 @@ function validateSource(source, errors, id) {
     if (typeof source.allowEmpty !== 'boolean') errors.push(issue(`${id}.source.allowEmpty must be boolean.`, id));
     return;
   }
+  // docguard.native-declarations#FR-004
+  if (source.adapter === 'native-initializer') {
+    exactKeys(source, ['adapter', 'path', 'symbol', 'field'], `${id}.source`, errors, id);
+    if (!isSafeEvidencePath(source.path) || !NATIVE_SOURCE_RE.test(source.path)) {
+      errors.push(issue(`${id}.source.path must be a safe repository-relative C or C++ path (.c, .h, .cc, .cpp, .cxx, .hpp, .hh, .hxx).`, id));
+    }
+    if (!PYTHON_SYMBOL_RE.test(source.symbol || '')) {
+      errors.push(issue(`${id}.source.symbol must be an ASCII identifier containing at most 128 characters.`, id));
+    }
+    if (source.field !== undefined && (!Number.isInteger(source.field) || source.field < 0 || source.field > 1023)) {
+      errors.push(issue(`${id}.source.field must be an integer from 0-1023.`, id));
+    }
+    return;
+  }
   if (REPORT_ADAPTERS.has(source.adapter)) {
     exactKeys(source, ['adapter', 'adapterVersion', 'path', 'producerVersion', 'command', 'inputs'], `${id}.source`, errors, id);
     if (!Number.isInteger(source.adapterVersion) || source.adapterVersion < 1 || source.adapterVersion > 100) {
@@ -158,6 +174,9 @@ function validatePredicate(predicate, source, statement, errors, id) {
   if (source?.adapter === 'python-literal-count' && predicate.kind !== 'count-equals') {
     errors.push(issue(`${id} must combine python-literal-count with count-equals.`, id));
   }
+  if (source?.adapter === 'native-initializer' && predicate.kind !== 'equals') {
+    errors.push(issue(`${id} must combine native-initializer with equals.`, id));
+  }
   if (REPORT_ADAPTERS.has(source?.adapter) && predicate.kind !== 'no-findings') {
     errors.push(issue(`${id} must combine ${source.adapter} with no-findings.`, id));
   }
@@ -193,16 +212,16 @@ export function validateEvidenceManifest(manifest) {
 }
 
 export function loadEvidenceManifest(projectDir, read = createEvidenceReader(projectDir)) {
-  const path = resolve(projectDir, EVIDENCE_MANIFEST_PATH);
-  if (!existsSync(path)) return { exists: false, manifest: null, errors: [], evidence: null };
-  const snapshot = read(EVIDENCE_MANIFEST_PATH);
+  const { rel, exists } = resolveStatePath(projectDir, 'evidence');
+  if (!exists) return { exists: false, manifest: null, errors: [], evidence: null };
+  const snapshot = read(rel);
   if (snapshot.content === null) {
-    return { exists: true, manifest: null, errors: [issue(`Cannot safely read ${EVIDENCE_MANIFEST_PATH}: ${snapshot.evidence.reason}.`)], evidence: snapshot.evidence };
+    return { exists: true, manifest: null, errors: [issue(`Cannot safely read ${rel}: ${snapshot.evidence.reason}.`)], evidence: snapshot.evidence };
   }
   let manifest;
   try { manifest = JSON.parse(snapshot.content); }
   catch (error) {
-    return { exists: true, manifest: null, errors: [issue(`${EVIDENCE_MANIFEST_PATH} is invalid JSON: ${error.message}`)], evidence: snapshot.evidence };
+    return { exists: true, manifest: null, errors: [issue(`${rel} is invalid JSON: ${error.message}`)], evidence: snapshot.evidence };
   }
   const errors = validateEvidenceManifest(manifest);
   return { exists: true, manifest: errors.length ? null : manifest, errors, evidence: snapshot.evidence };

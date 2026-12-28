@@ -31,10 +31,16 @@ import { inspectSections } from '../writers/sections.mjs';
 import { createEvidenceReader } from './semantic-claims.mjs';
 import { coveredSections, docLockStatus } from './doc-deps.mjs';
 import { instructionFilesOnDisk, instructionKind, safeProjectPath } from './instruction-scopes.mjs';
+import { ROOT_AGENT_FILES, rootAgentDocs } from '../shared-agent-instructions.mjs';
 import { listTrackedFiles } from '../shared-git.mjs';
 import { normalizePath } from './api-doc.mjs';
+import { parseLifecycleStatus, retiredKind } from './lifecycle-status.mjs';
+import { labelContext } from '../shared-labels.mjs';
+import { currentFileCodes } from '../sensor-cache.mjs';
+import { excerptStaleness } from './recorded-review-signals.mjs';
 
-export const AGENT_FILES = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md'];
+// docguard.agent-instruction-role#FR-002: the role owns the root-level list.
+export { ROOT_AGENT_FILES as AGENT_FILES };
 export const READ_DEFAULT_BYTES = 8 * 1024;
 export const READ_MAX_BYTES = 32 * 1024;
 const LIST_CAP = 50;
@@ -285,7 +291,7 @@ export function docsForPath(projectDir, config, path) {
   const agentInstructions = [];
   const tracked = listTrackedFiles(projectDir) || [];
   const instructionFiles = [...new Set([
-    ...AGENT_FILES,
+    ...rootAgentDocs(projectDir, config),
     ...tracked.filter(f => instructionKind(f)),
     ...instructionFilesOnDisk(projectDir).files,
   ])].sort();
@@ -315,6 +321,7 @@ export function docsForPath(projectDir, config, path) {
   }
   const uniq = arr => [...new Map(arr.map(x => [JSON.stringify(x), x])).values()];
   const owned = ownerOf(projectDir, config, normalized);
+  const docs = referencingDocs(projectDir, [...references, ...agentInstructions].map(r => r.doc), labelContext(config));
   return {
     path: normalized,
     exists: target.exists,
@@ -327,6 +334,34 @@ export function docsForPath(projectDir, config, path) {
     // docguard.doc-ownership-map#FR-004: the declared owner, when a map exists.
     owner: owned.owner,
     ...(owned.reason ? { ownerReason: owned.reason } : {}),
+    docs,
+  };
+}
+
+/**
+ * docguard.dora-evidence#FR-005: how far to trust the referencing documents,
+ * in as few bytes as an agent can read it (spec 031 budgets them): only a
+ * document that is not active is listed under `lifecycle`, so an agent can
+ * skip a superseded one; `openFindings` lists a document's finding codes only
+ * from a sensor cache for this exact tree state, since running guard inside an
+ * MCP call is too slow to be worth it; `findingsBasis` says which.
+ */
+function referencingDocs(projectDir, files, labels = null) {
+  const unique = [...new Set(files)].sort();
+  if (!unique.length) return {};
+  const codes = currentFileCodes(projectDir);
+  const lifecycle = {};
+  const openFindings = {};
+  for (const file of unique) {
+    let status = null;
+    try { status = parseLifecycleStatus(readFileSync(resolve(projectDir, file), 'utf8'), labels)?.toLowerCase() || null; } catch { /* unreadable: no status */ }
+    if (status && status !== 'active') lifecycle[file] = retiredKind(status, labels) ?? status;
+    if (codes?.[file]?.length) openFindings[file] = codes[file];
+  }
+  return {
+    findingsBasis: codes ? 'sensor-cache' : 'no-current-guard-run',
+    ...(Object.keys(lifecycle).length ? { lifecycle } : {}),
+    ...(codes ? { openFindings } : {}),
   };
 }
 
@@ -410,13 +445,26 @@ export function readSection(projectDir, config, { doc, id, anchor, heading, line
   }
   const body = Buffer.from(lines.slice(range[0] - 1, range[1]).join('\n'));
   const slice = body.subarray(start, start + limit);
-  // Never split a UTF-8 sequence: back off to the last complete character.
+  // Never split a UTF-8 sequence: back off to the last complete character,
+  // unless `limit` is smaller than the leading multi-byte sequence, in which case
+  // emit that single character so pagination always makes forward progress.
   let text = slice.toString('utf8');
   if (text.endsWith('\uFFFD')) text = text.slice(0, -1);
-  const consumed = Buffer.byteLength(text);
+  let consumed = Buffer.byteLength(text);
+  if (consumed === 0 && start < body.length) {
+    let charEnd = start + 1;
+    while (charEnd < body.length && (body[charEnd] & 0xc0) === 0x80) charEnd++;
+    text = body.subarray(start, charEnd).toString('utf8');
+    consumed = charEnd - start;
+  }
   const truncated = start + consumed < body.length;
+  // T028b (from spec 096): a section of a document that is due for review, or whose review no longer covers
+  // it, says so; `stalenessBasis` says what was looked at, so an unmarked section is not read as fresh.
+  const staleness = excerptStaleness(projectDir, config, [doc]);
+  const mark = staleness.marks.get(doc);
   return {
     doc, matchedBy, startLine: range[0], endLine: range[1], totalBytes: body.length,
     offset: start, content: text, truncated, ...(truncated ? { nextOffset: start + consumed } : {}),
+    stalenessBasis: staleness.basis, ...(mark ? { possiblyStale: mark } : {}),
   };
 }

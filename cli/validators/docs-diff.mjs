@@ -23,23 +23,25 @@
 
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { resolve, join, extname, basename, relative } from 'node:path';
-import { shouldIgnore, globMatch, compileGlob, walkFiles as sharedWalkFiles } from '../shared-ignore.mjs';
+import { DEFAULT_IGNORE_DIRS, shouldIgnore, globMatch, compileGlob, walkFiles as sharedWalkFiles } from '../shared-ignore.mjs';
+import { TEST_LOCATIONS } from '../shared-file-kind.mjs';
 import { resolveSourceRoots } from '../shared-source.mjs';
 import { scanCodeTechnologies, TECH_PATTERNS } from '../scanners/tech-stack.mjs';
 import { docRolePath, resolveDocRole } from '../shared-doc-roles.mjs';
+import { roleDocument } from '../shared-doc-role-hint.mjs';
 import { mkFinding, resultFromFindings } from '../findings.mjs';
 import { visibleMarkdown } from '../shared-html-comments.mjs';
+import { contractFields } from '../shared-result-contract.mjs';
+import { LANGUAGE_NOT_SUPPORTED, unreadEntry } from '../shared-labels.mjs';
+import { nonEnglishDocument } from '../shared-doc-language.mjs';
+import { codeExtensions } from '../shared-languages.mjs';
 
-const IGNORE_DIRS = new Set([
-  'node_modules', '.git', '.next', 'dist', 'build',
-  'coverage', '.cache', '__pycache__', '.venv', 'vendor',
-  'docs-canonical', 'docs-implementation', 'templates',
-]);
+// The shared build-output and package-cache set, plus DocGuard's own document homes. A scaffolder's templates are
+// a file kind (specs/100-file-kinds), left out below.
+const IGNORE_DIRS = new Set([...DEFAULT_IGNORE_DIRS, 'docs-canonical', 'docs-implementation']);
 
-const CODE_EXTENSIONS = new Set([
-  '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx',
-  '.py', '.java', '.go', '.rs', '.rb', '.php',
-]);
+// One language list for every scanner (specs/107-language-registry): every programming language.
+const CODE_EXTENSIONS = codeExtensions();
 
 // v0.29: one stable finding code per drift domain (not per occurrence).
 // Location = the canonical doc that owns the domain, so an agent knows which
@@ -68,6 +70,49 @@ const DRIFT_FINDINGS = {
  * Validate doc-code alignment — compares canonical docs vs source code.
  * @returns {{ errors: string[], warnings: string[], passed: number, total: number }}
  */
+/**
+ * Whether Docs-Diff's kind of check belongs to the project: it compares the
+ * technologies a package manifest declares with ARCHITECTURE.md and the test
+ * files on disk with TEST-SPEC.md, so it applies to a project that has a
+ * manifest or test files. A missing ARCHITECTURE.md or TEST-SPEC.md is not the
+ * reason it would not apply.
+ * @implements docguard.strict-by-default#FR-006
+ */
+export function applies(projectDir, config = {}) {
+  const scan = scanCodeTechnologies(projectDir, config);
+  if (scan.hasManifest) return { applies: true, evidence: `the project has a package manifest (${scan.evidence.length} technology signal(s))` };
+  const tests = collectCodeTests(projectDir, config);
+  if (tests.size > 0) return { applies: true, evidence: `${tests.size} test file(s) on disk, for example ${[...tests][0]}` };
+  return { applies: false, evidence: 'no package manifest that declares technologies and no test file on disk' };
+}
+
+function docsDiffContract(projectDir, config, performed, found, notSupported = []) {
+  const arch = docRolePath(config, 'architecture');
+  const testSpec = docRolePath(config, 'testSpec');
+  return contractFields({
+    performed, found, ran: `compared ${performed} of the tech stack and the test files with their documents`,
+    decide: () => applies(projectDir, config),
+    empty: (decision) => {
+      // The tech stack was the only thing it would have compared and its document is not in English (spec 104 FR-022).
+      if (decision.applies && notSupported.length) return { emptyCause: LANGUAGE_NOT_SUPPORTED, note: `Docs-Diff did not compare the tech stack of ${notSupported[0].path}: ${notSupported[0].reason}.`, howToConfigure: notSupported[0].howToConfigure };
+      if (!decision.applies) return { note: `Docs-Diff found no package manifest and no test file, so it compared no technology with ${arch} and no test with ${testSpec}.`, howToConfigure: `Nothing to configure unless the project has a package manifest or tests: then Docs-Diff compares them with ${arch} and ${testSpec}.` };
+      const noDocs = !existsSync(resolveDocRole(projectDir, config, 'architecture')) && !existsSync(resolveDocRole(projectDir, config, 'testSpec'));
+      const a = roleDocument(projectDir, config, 'architecture');
+      const t = roleDocument(projectDir, config, 'testSpec');
+      if (!noDocs) return { emptyCause: 'needs-content', note: `${arch} and ${testSpec} give Docs-Diff nothing to compare: neither names a technology or a test file that the code side also lacks.`, howToConfigure: `${a.lead}${t.lead}Name the project's technologies in ${arch} and list its test files in ${testSpec}, each test file in backticks, so Docs-Diff can compare the two sides.${a.parts && t.parts ? ` If the project already keeps these documents under another name or in another folder, map each instead of creating a second one, in .docguard.json (\`docs.roles\`): ${a.parts.snippet} and ${t.parts.snippet}.${a.parts.looked}${t.parts.looked}` : `${a.tail}${t.tail}`}` };
+      const archNeeds = 'the technologies the project uses (for example "Express" for an express dependency)';
+      const testNeeds = 'the test files listed in backticks (`tests/a.test.js`)';
+      const howToConfigure = [
+        a.lead ? `${a.lead}It needs ${archNeeds} named.` : `Create ${arch} naming ${archNeeds}.`,
+        t.lead ? `${t.lead}It needs ${testNeeds}.` : `Create ${testSpec} listing the test files in backticks (\`tests/a.test.js\`).`,
+        !a.lead && !t.lead ? '`docguard generate` drafts both.' : '',
+        a.parts && t.parts ? `If the project already keeps these documents under another name or in another folder, map each instead of creating a second one, in .docguard.json (\`docs.roles\`): ${a.parts.snippet} and ${t.parts.snippet}.${a.parts.looked}${t.parts.looked}` : `${a.tail}${t.tail}`.trim(),
+      ].filter(Boolean).join(' ');
+      return { emptyCause: 'needs-declaration', note: `Docs-Diff found ${decision.evidence}, but neither ${arch} nor ${testSpec}, so it compared nothing with a document.`, howToConfigure };
+    },
+  });
+}
+
 export function validateDocsDiff(projectDir, config = {}) {
   const findings = [];
   let passed = 0;
@@ -76,8 +121,18 @@ export function validateDocsDiff(projectDir, config = {}) {
   // NOTE: env-var drift is owned by the Environment validator (which compares
   // documented vars against real process.env / import.meta.env usage). Docs-Diff
   // covers tech-stack and test-file drift to avoid double-reporting.
+  // spec 104 FR-022: the tech-stack comparison reads English prose (negations, lists, removals), so a
+  // document in another language is listed with `language-not-supported`, never compared and never passed
+  // silently. The test-file comparison reads backticked paths and stays. Without `docs.language` nothing changes.
+  const notSupported = [];
+  const archRel = docRolePath(config, 'architecture');
+  const archLanguage = existsSync(resolveDocRole(projectDir, config, 'architecture')) ? nonEnglishDocument(config, archRel) : null;
+  let stack = null;
+  if (archLanguage) {
+    if (scanCodeTechnologies(projectDir, config).hasManifest) notSupported.push(unreadEntry(archRel, archLanguage, 'the tech stack it names'));
+  } else stack = techStackDiff(projectDir, config);
   const checks = [
-    techStackDiff(projectDir, config),
+    stack,
     diffTests(projectDir, config),
   ];
 
@@ -123,7 +178,11 @@ export function validateDocsDiff(projectDir, config = {}) {
     }
   }
 
-  return resultFromFindings(findings, { passed, total });
+  return {
+    ...resultFromFindings(findings, { passed, total }),
+    ...docsDiffContract(projectDir, config, total, findings.length > 0, notSupported),
+    ...(notSupported.length ? { unexaminedDocuments: notSupported } : {}),
+  };
 }
 
 // ── Diff Functions (lightweight versions for validator) ──────────────────
@@ -368,7 +427,10 @@ export function extractDocumentedTests(markdown, config = {}) {
   // Strip fenced code blocks first — they contain shell commands like
   // `npx playwright test login.spec.ts` whose tokens were being mis-extracted
   // as documented test files.
-  const content = String(markdown).replace(/```[\s\S]*?```/g, '');
+  const content = String(markdown)
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/~~~[\s\S]*?~~~/g, '');
   const docTests = new Set();
   const testFileName = /^[^`\s]*\.(?:test|spec)\.[a-zA-Z0-9]+$/;
 
@@ -536,21 +598,21 @@ export function collectCodeTests(dir, config = {}) {
 
   // 2. recursive scan of each source root (co-located + nested __tests__)
   for (const root of resolveSourceRoots(dir, config)) {
-    for (const f of getFilesRecursive(root, config)) {
+    for (const f of getFilesRecursive(root, config, dir)) {
       if (isTest(f)) {
-        const rel = relative(dir, f);
+        const rel = relative(dir, f).replace(/\\/g, '/');
         if (!shouldIgnore(rel, config)) codeTests.add(rel);
       }
     }
   }
 
   // 3. root-level conventional test dirs (e2e lives outside any source root)
-  for (const td of ['tests', 'test', '__tests__', 'spec', 'e2e', 'cypress']) {
+  for (const td of [...TEST_LOCATIONS, 'cypress']) {
     const testDir = join(resolve(dir), td);
     if (!existsSync(testDir)) continue;
-    for (const f of getFilesRecursive(testDir, config)) {
+    for (const f of getFilesRecursive(testDir, config, dir)) {
       if (isTest(f)) {
-        const rel = relative(dir, f);
+        const rel = relative(dir, f).replace(/\\/g, '/');
         if (!shouldIgnore(rel, config)) codeTests.add(rel);
       }
     }
@@ -577,15 +639,15 @@ export function getTestFilesFromPatterns(dir, patterns, config) {
     if (globMatch(relPath, patterns)) {
       results.add(relPath);
     }
-  }, { ignoreDirs: IGNORE_DIRS });
+  }, { ignoreDirs: IGNORE_DIRS, root: dir, config, skipKinds: ['template'] });
   return [...results];
 }
 
 // v0.29 consolidation: traversal delegates to the shared canonical walker.
-function getFilesRecursive(dir, config) {
+function getFilesRecursive(dir, config, projectDir = dir) {
   const results = [];
   sharedWalkFiles(dir, (fullPath) => {
     if (CODE_EXTENSIONS.has(extname(fullPath))) results.push(fullPath);
-  }, { ignoreDirs: IGNORE_DIRS });
+  }, { ignoreDirs: IGNORE_DIRS, root: projectDir, config, skipKinds: ['template'] });
   return results;
 }

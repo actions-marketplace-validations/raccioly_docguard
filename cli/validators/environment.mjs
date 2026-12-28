@@ -6,6 +6,7 @@
  * @implements docguard.fallback-language-coverage#FR-004
  */
 import { docRolePath, resolveDocRole } from '../shared-doc-roles.mjs';
+import { roleDocument } from '../shared-doc-role-hint.mjs';
 /**
  * Environment Validator — Checks ENVIRONMENT.md docs and .env.example
  * Now respects projectTypeConfig (e.g., skip env checks for CLI tools)
@@ -18,10 +19,13 @@ import { docRolePath, resolveDocRole } from '../shared-doc-roles.mjs';
 
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
-import { describeLanguageCounts, grepEnvUsage, resolveSourceRoots, summarizeTiers, tierFor } from '../shared-source.mjs';
+import { describeLanguageCounts, grepEnvUsage, isSystemEnvVar, resolveSourceRoots, summarizeTiers, SYSTEM_ENV_VARS, tierFor } from '../shared-source.mjs';
 import { shouldIgnore } from '../shared-ignore.mjs';
-import { docHasSection } from '../shared.mjs';
+import { sectionState } from '../shared.mjs';
+import { acceptedFormsHint, LANGUAGE_NOT_SUPPORTED, unsupportedEntry } from '../shared-labels.mjs';
+import { documentLanguage } from '../shared-doc-language.mjs';
 import { mkFinding, resultFromFindings } from '../findings.mjs';
+import { contractFields } from '../shared-result-contract.mjs';
 
 const ENV_TEMPLATE_NAMES = ['.env.example', '.env.template'];
 
@@ -82,6 +86,45 @@ function discoverEnvTemplates(projectDir, config) {
   return [...templates].sort();
 }
 
+/**
+ * Whether Environment's kind of check belongs to the project: it applies when
+ * the project has an environment document, a `.env.example` / `.env.template`,
+ * or source that reads environment variables. A project with none of the three
+ * has no environment to document; a missing ENVIRONMENT.md is not the reason.
+ * @implements docguard.strict-by-default#FR-006
+ */
+export function applies(projectDir, config = {}) {
+  const envDoc = docRolePath(config, 'environment');
+  if (existsSync(resolveDocRole(projectDir, config, 'environment'))) return { applies: true, evidence: `${envDoc} exists` };
+  const templates = discoverEnvTemplates(projectDir, config);
+  if (templates.length > 0) return { applies: true, evidence: `${relative(resolve(projectDir), templates[0]).split(sep).join('/')} lists environment variables` };
+  const used = grepEnvUsage(projectDir, config);
+  if (used.size > 0) return { applies: true, evidence: `source reads ${used.size} environment variable(s), for example ${[...used][0]}` };
+  return { applies: false, evidence: `no ${envDoc}, no .env.example or .env.template, and no source file that reads an environment variable` };
+}
+
+function environmentContract(projectDir, config, performed, found, notSupported = []) {
+  const envDoc = docRolePath(config, 'environment');
+  return contractFields({
+    performed, found, ran: `checked the sections of ${envDoc} and the variables the code reads against it`,
+    decide: () => applies(projectDir, config),
+    empty: (decision) => decision.applies && notSupported.length
+      // Every section was read and none could be judged for the document's language: a limit of DocGuard (spec 104 FR-019).
+      ? { emptyCause: LANGUAGE_NOT_SUPPORTED, note: `Environment read ${envDoc} and judged no section: ${notSupported[0].reason}.`, howToConfigure: notSupported[0].howToConfigure }
+      : decision.applies
+      ? (() => {
+        const role = roleDocument(projectDir, config, 'environment');
+        const content = 'a "## Setup Steps" section and a "## Environment Variables" section that lists every variable the code reads; `.env.example` entries count as documentation';
+        return { emptyCause: 'needs-declaration', note: `Environment found ${decision.evidence}, but no ${envDoc}, so it compared no variable with a document.`, howToConfigure: role.lead ? `${role.lead}The document needs ${content}.` : `Create ${envDoc} with ${content} (\`docguard generate\` drafts it from the code).${role.tail}` };
+      })()
+      : { note: `Environment found no ${envDoc}, no .env template and no source that reads an environment variable, so there is nothing to document.`, howToConfigure: `Nothing to configure unless the project reads environment variables: then document them in ${envDoc}.` },
+  });
+}
+
+/**
+ * @implements docguard.document-languages#FR-008
+ * @implements docguard.document-languages#FR-011
+ */
 export function validateEnvironment(projectDir, config) {
   const findings = [];
   let passed = 0;
@@ -94,7 +137,7 @@ export function validateEnvironment(projectDir, config) {
   if (!existsSync(envDocPath)) {
     // Structure validator catches missing files. Keep the exact legacy shape
     // here (no `findings` key) — tests deep-equal this early return.
-    return { name: 'environment', errors: [], warnings: [], passed: 0, total: 0 };
+    return { name: 'environment', errors: [], warnings: [], passed: 0, total: 0, ...environmentContract(projectDir, config, 0, false) };
   }
 
   const content = readFileSync(envDocPath, 'utf-8');
@@ -103,32 +146,46 @@ export function validateEnvironment(projectDir, config) {
   // whitespace-, section-number- and synonym-tolerant), so the two validators
   // cannot disagree about the same heading.
   // @implements docguard.doc-validator-fidelity#FR-001
-  total++;
-  if (docHasSection(content, '## Setup Steps') || docHasSection(content, '## Prerequisites')) {
+  // spec 104: the same resolver with the project's label context. A section the
+  // language cannot be judged for (a `docs.language` with no built-in set) is
+  // listed in `unexaminedDocuments` (cause `language-not-supported`) and counted as neither passed nor failed.
+  const labels = documentLanguage(config, envDoc);
+  const unjudged = [];
+  const setup = [sectionState(content, '## Setup Steps', labels), sectionState(content, '## Prerequisites', labels)];
+  if (setup.includes('present')) {
+    total++;
     passed++;
+  } else if (setup.includes('unsupported')) {
+    unjudged.push('setup-steps', 'prerequisites');
   } else {
+    total++;
     findings.push(mkFinding({
       code: 'ENV001',
       validator: 'environment',
       severity: 'warn',
-      message: 'ENVIRONMENT.md: missing "## Prerequisites" or "## Setup Steps" section',
+      message: 'ENVIRONMENT.md: missing "## Prerequisites" or "## Setup Steps" section' + acceptedFormsHint('setup-steps', labels) + acceptedFormsHint('prerequisites', labels),
       location: envDoc,
       suggestion: { kind: 'fix', text: 'Add a "## Setup Steps" (or "## Prerequisites") section describing how to get the project running' },
     }));
   }
 
-  total++;
-  if (docHasSection(content, '## Environment Variables')) {
-    passed++;
+  const variables = sectionState(content, '## Environment Variables', labels);
+  if (variables === 'unsupported') {
+    unjudged.push('environment-variables');
   } else {
-    findings.push(mkFinding({
-      code: 'ENV002',
-      validator: 'environment',
-      severity: 'warn',
-      message: 'ENVIRONMENT.md: missing "## Environment Variables" section',
-      location: envDoc,
-      suggestion: { kind: 'fix', text: 'Add a "## Environment Variables" section documenting each variable the app reads' },
-    }));
+    total++;
+    if (variables === 'present') {
+      passed++;
+    } else {
+      findings.push(mkFinding({
+        code: 'ENV002',
+        validator: 'environment',
+        severity: 'warn',
+        message: 'ENVIRONMENT.md: missing "## Environment Variables" section' + acceptedFormsHint('environment-variables', labels),
+        location: envDoc,
+        suggestion: { kind: 'fix', text: 'Add a "## Environment Variables" section documenting each variable the app reads' },
+      }));
+    }
   }
 
   // ── Real code-truth check: env vars USED in code but documented nowhere ──
@@ -147,13 +204,8 @@ export function validateEnvironment(projectDir, config) {
     // causing asymmetric flagging between diff and this validator. Apps
     // legitimately treat NODE_ENV as app config; keep the list to vars that
     // no sane application would read as runtime config.
-    const SYSTEM = new Set([
-      'PATH','HOME','USER','USERNAME','SHELL','PWD','OLDPWD','TMPDIR','TEMP','TMP',
-      'LANG','LC_ALL','LC_CTYPE','LC_MESSAGES','TZ',
-      'EDITOR','VISUAL','PAGER','TERM','COLORTERM',
-      'DISPLAY','SSH_AUTH_SOCK','SSH_CONNECTION','SSH_TTY',
-      'XDG_CONFIG_HOME','XDG_DATA_HOME','XDG_CACHE_HOME','XDG_RUNTIME_DIR',
-    ]);
+    // One list, shared with `docguard diff` (docguard.native-trial-fixes#FR-002).
+    const SYSTEM = SYSTEM_ENV_VARS;
     let m;
     while ((m = varRe.exec(content)) !== null) {
       if (m[1].length < 3) continue; // 'OK' / 'ID' etc. are too short to be env var refs
@@ -192,14 +244,17 @@ export function validateEnvironment(projectDir, config) {
     // (docguard.fallback-language-coverage#FR-004).
     if (codeUsed.unscanned?.length) {
       const total = codeUsed.unscanned.reduce((sum, item) => sum + item.files, 0);
-      gaps.push(`Env reads are matched by pattern in JS/TS, Python, Go, Java, Kotlin, Ruby, PHP, C# and Rust, and in Spring config files; ${describeLanguageCounts(codeUsed.unscanned)} ${total === 1 ? 'has' : 'have'} no env patterns, so a variable read there is not seen and cannot be checked against ${envDoc}.`);
+      gaps.push(`Env reads are matched by pattern in JS/TS, Python, Go, Java, Kotlin, Ruby, PHP, C#, Rust, C, C++, Objective-C, Objective-C++ and Swift, and in Spring config files; ${describeLanguageCounts(codeUsed.unscanned)} ${total === 1 ? 'has' : 'have'} no env patterns, so a variable read there is not seen and cannot be checked against ${envDoc}.`);
     }
     if (gaps.length) applicability = { status: 'partial', reason: gaps.join(' ') };
 
     // Only assess when code actually reads env vars — otherwise the check is
     // vacuous (always passes) and would just inflate the count.
-    if (codeUsed.size > 0) {
-      const usedButUndocumented = [...codeUsed].filter(v => !documented.has(v));
+    // docguard.native-trial-fixes#FR-002: system variables are skipped on the code side too, as on the docs side
+    // above; otherwise a read of HOME could never count as documented.
+    const appUsed = [...codeUsed].filter(v => !isSystemEnvVar(v));
+    if (appUsed.length > 0) {
+      const usedButUndocumented = appUsed.filter(v => !documented.has(v));
       total++;
       if (usedButUndocumented.length === 0) {
         passed++;
@@ -275,5 +330,13 @@ export function validateEnvironment(projectDir, config) {
     passed++;
   }
 
-  return { name: 'environment', ...(applicability ? { applicability } : {}), ...resultFromFindings(findings, { passed, total }) };
+  const notSupported = unjudged.length ? [unsupportedEntry(envDoc, unjudged, labels)] : [];
+  return {
+    name: 'environment',
+    ...(applicability ? { applicability: { status: 'partial', reason: applicability.reason } } : {}),
+    ...resultFromFindings(findings, { passed, total }),
+    // A section that could not be judged is listed with the cause; only when nothing was judged is the result empty for it.
+    ...environmentContract(projectDir, config, total, findings.length > 0, notSupported),
+    ...(notSupported.length ? { unexaminedDocuments: notSupported } : {}),
+  };
 }

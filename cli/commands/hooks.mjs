@@ -5,6 +5,7 @@
  */
 
 import { existsSync, mkdirSync, chmodSync, readFileSync, unlinkSync } from 'node:fs';
+import { ROOT_AGENT_FILES } from '../shared-agent-instructions.mjs';
 
 // v0.16-P3: managed-block markers. Letting users extend the hook with their
 // own commands (data-file guards, lint checks, etc.) without us clobbering
@@ -29,8 +30,8 @@ import { existsSync, mkdirSync, chmodSync, readFileSync, unlinkSync } from 'node
 // the line belongs instead. (docguard.field-report-followups#FR-004)
 const MANAGER_COMMANDS = {
   __proto__: null,
-  'pre-commit': 'npx docguard-cli guard --changed-only',
-  'pre-push': 'npx docguard-cli ci',
+  'pre-commit': 'npx docguard-cli guard --changed-only --warnings-exit-zero',
+  'pre-push': 'npx docguard-cli ci --warnings-exit-zero',
 };
 
 /**
@@ -137,6 +138,7 @@ import { ensureStateDir } from '../writers/state-dir.mjs';
 import { resolveHooksTarget } from '../shared-git.mjs';
 import { listCanonicalDocs } from '../shared-ignore.mjs';
 import { namesToken } from '../scanners/doc-references.mjs';
+import { codePathPattern } from '../shared-languages.mjs';
 
 // Git enforcement is offline and fail-closed; agent nudges stay best-effort.
 const ENFORCEMENT_RUNTIME = `
@@ -146,7 +148,7 @@ const ENFORCEMENT_RUNTIME = `
 # everywhere while the config exists on one branch only. A project that has not
 # adopted DocGuard must not be blocked by a hook installed from another branch.
 if [ ! -f ".docguard.json" ]; then
-  echo "DocGuard: not initialised here (no .docguard.json) — skipping."
+  echo "DocGuard: not initialized here (no .docguard.json) — skipping."
   echo "          Adopt it with: docguard init"
   exit 0
 fi
@@ -174,7 +176,7 @@ const HOOKS = {
     content: `#!/bin/sh
 # DocGuard pre-commit hook
 # Validates CDD compliance before allowing commits
-# Install: docguard hooks --type pre-commit
+# Install: docguard init --with hooks --type pre-commit
 # Remove: rm .git/hooks/pre-commit
 
 echo "🛡️  Running DocGuard guard..."
@@ -185,7 +187,7 @@ EXIT_CODE=$?
 
 if [ "$EXIT_CODE" -eq 3 ]; then
   echo ""
-  echo "DocGuard: project not initialised — commit allowed"
+  echo "DocGuard: project not initialized — commit allowed"
 elif [ "$EXIT_CODE" -ne 0 ] && [ "$EXIT_CODE" -ne 2 ]; then
   echo ""
   echo "❌ DocGuard guard FAILED — commit blocked"
@@ -206,7 +208,7 @@ fi
     content: `#!/bin/sh
 # DocGuard pre-push hook
 # Enforces minimum CDD score before allowing push
-# Install: docguard hooks --type pre-push
+# Install: docguard init --with hooks --type pre-push
 # Remove: rm .git/hooks/pre-push
 
 MIN_SCORE=60
@@ -257,7 +259,7 @@ echo "   ✅ Score meets minimum threshold"
     content: `#!/bin/sh
 # DocGuard commit-msg hook
 # Validates conventional commit message format
-# Install: docguard hooks --type commit-msg
+# Install: docguard init --with hooks --type commit-msg
 # Remove: rm .git/hooks/commit-msg
 
 COMMIT_MSG_FILE=$1
@@ -290,11 +292,11 @@ fi
 };
 
 // Auto-fix variant of the pre-commit hook: apply deterministic fixes, re-stage,
-// then validate. Installed with: docguard hooks --type pre-commit --auto-fix
+// then validate. Installed with: docguard init --with hooks --type pre-commit --auto-fix
 const PRE_COMMIT_AUTOFIX = `#!/bin/sh
 # DocGuard pre-commit hook (auto-fix mode)
 # Applies deterministic (no-LLM) fixes, then validates.
-# Install: docguard hooks --type pre-commit --auto-fix
+# Install: docguard init --with hooks --type pre-commit --auto-fix
 # Remove: rm .git/hooks/pre-commit
 
 ${ENFORCEMENT_RUNTIME}
@@ -317,7 +319,7 @@ EXIT_CODE=$?
 
 if [ "$EXIT_CODE" -eq 3 ]; then
   echo ""
-  echo "DocGuard: project not initialised — commit allowed"
+  echo "DocGuard: project not initialized — commit allowed"
 elif [ "$EXIT_CODE" -ne 0 ] && [ "$EXIT_CODE" -ne 2 ]; then
   echo ""
   echo "❌ DocGuard guard FAILED — commit blocked."
@@ -362,7 +364,7 @@ function refuseSharedFolder(target, hookTypes, flags) {
       if (MANAGER_COMMANDS[name]) console.log(`       ${name}: ${c.cyan}${MANAGER_COMMANDS[name]}${c.reset}`);
     }
     console.log(`   ${c.dim}• Or give this repository its own hooks folder (Git then skips the shared hooks here):${c.reset}`);
-    console.log(`       ${c.cyan}git config --local core.hooksPath .githooks && docguard hooks${c.reset}`);
+    console.log(`       ${c.cyan}git config --local core.hooksPath .githooks && docguard init --with hooks${c.reset}`);
   }
   console.log('');
   process.exit(1);
@@ -427,8 +429,8 @@ export function runHooks(projectDir, config, flags) {
               : `${c.dim}not installed${c.reset}`;
       console.log(`    ${c.cyan}${name}${c.reset}: ${hook.description} [${status}]`);
     }
-    console.log(`\n  ${c.dim}Install: docguard hooks --type <name>${c.reset}`);
-    console.log(`  ${c.dim}Install all: docguard hooks${c.reset}\n`);
+    console.log(`\n  ${c.dim}Install: docguard init --with hooks --type <name>${c.reset}`);
+    console.log(`  ${c.dim}Install all: docguard init --with hooks${c.reset}\n`);
     return;
   }
 
@@ -536,7 +538,7 @@ export function runHooks(projectDir, config, flags) {
   if (installed > 0) {
     console.log(`\n  ${c.dim}Hooks run automatically on git operations.${c.reset}`);
     console.log(`  ${c.dim}Skip with: git commit --no-verify${c.reset}`);
-    console.log(`  ${c.dim}Remove with: docguard hooks --remove${c.reset}`);
+    console.log(`  ${c.dim}Remove with: docguard init --with hooks --remove${c.reset}`);
   }
 
   console.log('');
@@ -561,8 +563,10 @@ export function runHooks(projectDir, config, flags) {
 const NUDGE_HOOK_COMMAND = 'docguard nudge-hook';
 const NUDGE_THROTTLE_MS = 30 * 60 * 1000; // one nudge per file per 30 min
 const NUDGE_STATE_PATH = '.docguard/nudge-state.json';
-const NUDGE_CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|rb|php|cs|swift)$/;
-const NUDGE_AGENT_FILES = new Set(['AGENTS.md', 'CLAUDE.md', 'GEMINI.md']);
+// One language list for every scanner (specs/107-language-registry): every programming language.
+const NUDGE_CODE_EXT = codePathPattern([], { flags: '' });
+// docguard.agent-instruction-role#FR-002: the role owns the root-level list.
+const NUDGE_AGENT_FILES = ROOT_AGENT_FILES;
 
 function isOurNudgeGroup(group) {
   return Array.isArray(group?.hooks) &&
@@ -643,7 +647,7 @@ export function runNudgeHook(projectDir) {
     const base = basename(rel);
     const isCanonicalDoc =
       (rel.startsWith('docs-canonical/') && rel.endsWith('.md')) ||
-      (NUDGE_AGENT_FILES.has(base) && !rel.includes('/'));
+      NUDGE_AGENT_FILES.includes(rel);
 
     if (isCanonicalDoc) {
       reason = `DocGuard: you edited ${rel} — a canonical/agent doc that gates this repo. ` +

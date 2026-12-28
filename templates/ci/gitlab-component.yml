@@ -12,7 +12,7 @@
 # Consumers then include it as:
 #
 #     include:
-#       - component: gitlab.com/raccioly/docguard-component/docguard@0.45.1
+#       - component: gitlab.com/raccioly/docguard-component/docguard@0.55.0
 #         inputs:
 #           command: guard
 #           fail_on_warning: true
@@ -20,7 +20,7 @@
 # Or, without the catalog, this works today from any repo via a plain include:
 #
 #     include:
-#       - remote: https://raw.githubusercontent.com/raccioly/docguard/v0.45.1/templates/ci/gitlab-component.yml
+#       - remote: https://raw.githubusercontent.com/raccioly/docguard/v0.55.0/templates/ci/gitlab-component.yml
 
 spec:
   inputs:
@@ -40,7 +40,7 @@ spec:
     version:
       description: docguard-cli version to run (npm dist-tag or exact version).
       type: string
-      default: '0.45.1'
+      default: '0.55.0'
     node_image:
       description: Node.js image for the job (needs git available, so prefer the non-alpine tags).
       type: string
@@ -69,15 +69,21 @@ docguard:
       npx "docguard-cli@$[[ inputs.version ]]" "$CMD" $FLAGS
       RC=$?
 
-      # guard exit code 2 = warnings only. Not a failure unless asked for.
-      if [ "$CMD" = "guard" ] && [ "$RC" = "2" ]; then
+      # Exit code 2 = warnings only, for guard and for ci. Not a failure unless asked for.
+      if { [ "$CMD" = "guard" ] || [ "$CMD" = "ci" ]; } && [ "$RC" = "2" ]; then
         if [ "$FAIL_ON_WARNING" = "true" ]; then
-          echo "DocGuard guard found warnings (fail_on_warning is enabled)."
+          echo "DocGuard $CMD found warnings (fail_on_warning is enabled)."
           RC=1
         else
-          echo "DocGuard guard found warnings — passing (set fail_on_warning: true to fail)."
+          echo "DocGuard $CMD found warnings — passing (set fail_on_warning: true to fail)."
           RC=0
         fi
+      fi
+
+      # guard exit code 4 = a check that applies to this project examined nothing (strict enforcement, the
+      # default), or a check could not decide. It stays a failure: the log above lists each item with its fix.
+      if [ "$CMD" = "guard" ] && [ "$RC" = "4" ]; then
+        echo "DocGuard guard exited 4: a check that applies to this project examined nothing. See the Adopt block above; set \"enforcement\": \"standard\" in .docguard.json to stay on the earlier behavior."
       fi
 
       # SARIF report as a browsable artifact — best-effort, never changes the verdict.

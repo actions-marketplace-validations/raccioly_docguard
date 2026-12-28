@@ -19,12 +19,13 @@
  * @req docguard.calibrated-finding-channels#SC-007
  * @req docguard.calibrated-finding-channels#SC-008
  */
+import { makeTempDir } from './helpers/temp-dir.mjs';
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync, execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
-import { tmpdir } from 'node:os';
+
 import { fileURLToPath } from 'node:url';
 import { derivePrecisionEvidence } from '../benchmarks/lib/precision-evidence.mjs';
 import { FIXTURE_GIT } from './helpers/git.mjs';
@@ -34,7 +35,7 @@ const CLI = join(ROOT, 'cli', 'docguard.mjs');
 const dirs = [];
 
 function project(files, { git = false } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'dg-accept-'));
+  const dir = makeTempDir('dg-accept-');
   dirs.push(dir);
   for (const [path, body] of Object.entries(files)) {
     mkdirSync(dirname(join(dir, path)), { recursive: true });
@@ -135,7 +136,7 @@ describe('FR-008 — the summary says what the work is', () => {
     const out = guard(dir);
     if (act > 0) assert.match(out, new RegExp(`${act} to fix`));
     if (escalate > 0) assert.match(out, new RegExp(`${escalate} to review`));
-    assert.match(out, /judgement is yours/, 'the line must explain what the split means');
+    assert.match(out, /judgment is yours/, 'the line must explain what the split means');
   });
 
   test('the uncertainty nudge counts CODES, not findings', () => {
@@ -284,7 +285,7 @@ describe('FR-007 — every surface that reads a guard run reports the same split
     assert.match(md, /Findings by disposition/);
     assert.match(md, /\| Code \| Severity \| Disposition \|/);
     // An auditor reading a column must be told what it can and cannot support.
-    assert.match(md, /the judgement belongs to the reader/);
+    assert.match(md, /the judgment belongs to the reader/);
   });
 });
 

@@ -30,8 +30,10 @@ import { auditInstructions } from '../scanners/instruction-audit.mjs';
 import { isGitRepo, getDiffText } from '../shared-git.mjs';
 import { parseUnifiedDiff, activityLabeledDiff } from '../shared-diff.mjs';
 import { coverSemanticClaims, evaluateEvidence } from '../evidence/evaluate.mjs';
+import { codePathPattern } from '../shared-languages.mjs';
 
-const CHANGE_CODE_EXT = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|rb|php|cs|swift|scala|dart)$/;
+// One language list for every scanner (specs/107-language-registry): every programming language.
+const CHANGE_CODE_EXT = codePathPattern([], { flags: '' });
 
 /**
  * Structured change context for staged agent tasks (feat 6). When `--since` is
@@ -183,7 +185,7 @@ function runEvidenceVerification(projectDir, config, flags) {
   console.log(`${c.bold}🔬 DocGuard Verify — declared evidence${c.reset}`);
   console.log(`${c.dim}   ${config.projectName} · exact statement-to-source checks${c.reset}\n`);
   if (!evaluation.exists) {
-    console.log(`  ${c.dim}No .docguard-evidence.json manifest is configured.${c.reset}`);
+    console.log(`  ${c.dim}No .docguard/evidence.json (or .docguard-evidence.json) manifest is configured.${c.reset}`);
     console.log(`  ${c.dim}Start from templates/evidence-manifest.json; heuristic discovery remains available with docguard verify --semantic.${c.reset}\n`);
     return;
   }
@@ -230,7 +232,7 @@ function runInstructionAudit(projectDir, config, flags) {
       findings: deterministic,
       taskCount: tasks.length,
       // How to act on this: findings are proven; tasks need judgment.
-      howToVerify: 'The findings are deterministic — fix them directly (delete the duplicate copy, resolve the negation in favour of one rule, repoint or remove stale paths/commands). For each task, read both rules in context and judge whether they contradict in practice; if so, report which should win, why, and which file to edit. DocGuard cannot judge the tasks — they require understanding intent.',
+      howToVerify: 'The findings are deterministic — fix them directly (delete the duplicate copy, resolve the negation in favor of one rule, repoint or remove stale paths/commands). For each task, read both rules in context and judge whether they contradict in practice; if so, report which should win, why, and which file to edit. DocGuard cannot judge the tasks — they require understanding intent.',
       ...(changeContext ? { changeContext } : {}),
       tasks,
     }, null, 2));

@@ -1,5 +1,5 @@
 ---
-description: "Reverse-engineer canonical documentation from existing codebase"
+description: "Reverse-engineer canonical docs from existing codebase"
 handoffs:
   - label: Validate Generated Docs
     agent: docguard.guard
@@ -11,7 +11,7 @@ handoffs:
 
 # DocGuard Generate
 
-Scans your codebase (JS/TS, Python, Rust, Go, Java/Kotlin, Ruby, PHP, C# — polyglot/monorepo-aware) and generates the canonical documentation memory: ARCHITECTURE.md, DATA-MODEL.md, TEST-SPEC.md, SECURITY.md, ENVIRONMENT.md, API-REFERENCE.md, SCREENS.md.
+Scans your codebase (JS/TS, Python, Rust, Go, Java/Kotlin, Ruby, PHP, C# — polyglot/monorepo-aware) and generates the canonical docs memory: ARCHITECTURE.md, DATA-MODEL.md, TEST-SPEC.md, SECURITY.md, ENVIRONMENT.md, API-REFERENCE.md, SCREENS.md.
 
 Two modes:
 
@@ -26,7 +26,7 @@ before any mapped document is written, even with `--force`.
 ## Running DocGuard
 
 Run `docguard` from PATH when it is installed. Otherwise run
-`npx --yes docguard-cli@0.45.1`, the release these instructions ship with, in its
+`npx --yes docguard-cli@0.55.0`, the release these instructions ship with, in its
 place. Every `docguard …` command below means one of the two.
 
 ## As-built specs for code that has none
@@ -35,7 +35,7 @@ place. Every `docguard …` command below means one of the two.
 
 ```bash
 docguard generate --spec src/billing            # preview the candidates
-docguard generate --spec src/billing --write    # create specs/NNN-as-built-src-billing/spec.md
+docguard generate --spec src/billing --write    # create specs/NNN-as-built-src-billing/spec.md (or under specKit.newSpecRoot)
 ```
 
 - DocGuard proposes one `FR-NNN` candidate per fact it can establish without an LLM: routes,
@@ -80,13 +80,18 @@ docguard generate --plan --format json $ARGUMENTS
 docguard generate $ARGUMENTS
 ```
 
-2. Review the generated docs in `docs-canonical/`. Each document includes:
+5. Review the generated docs in `docs-canonical/`. Each document includes:
    - Structured sections based on industry standards
    - Data extracted from your actual codebase (routes, schemas, configs)
    - Standards citation footer referencing relevant specifications
    - DocGuard metadata headers for freshness tracking
 
-3. Customize with `--doc <name>` to generate a specific document only.
+6. To generate one document only, add `--doc <name>` to the deterministic form
+   (`architecture`, `api-reference`, `data-model`, `environment`, `test-spec` or `security`):
+
+```bash
+docguard generate --doc security
+```
 
 ## Generated Documents
 
@@ -101,5 +106,5 @@ docguard generate $ARGUMENTS
 
 ## Flags
 
-- `--doc <name>` — Generate a specific document only
+- `--doc <name>` — Generate one document only, in the deterministic form (not with `--plan`)
 - `--dir <path>` — Run on a different directory; explicit selection suppresses ancestor-root guidance

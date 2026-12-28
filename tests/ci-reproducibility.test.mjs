@@ -4,10 +4,11 @@
  *
  * @req docguard.release-cut-green#FR-007
  */
+import { makeTempDir } from './helpers/temp-dir.mjs';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -26,11 +27,18 @@ const pins = {
     '11d5960a326750d5838078e36cf38b85af677262': 'https://api.github.com/repos/actions/checkout/git/ref/tags/v4.4.0',
   },
   'actions/setup-node': {
-    '820762786026740c76f36085b0efc47a31fe5020': 'https://api.github.com/repos/actions/setup-node/git/ref/tags/v7.0.0',
+    '8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce': 'https://api.github.com/repos/actions/setup-node/git/ref/tags/v7.2.0',
+    '949feb2413d6458794dcd2491c4babbbce0c15c1': 'https://api.github.com/repos/actions/setup-node/git/ref/tags/v7.1.0',
     '49933ea5288caeca8642d1e84afbd3f7d6820020': 'https://api.github.com/repos/actions/setup-node/git/ref/tags/v4.4.0',
   },
+  'actions/cache/restore': {
+    '55cc8345863c7cc4c66a329aec7e433d2d1c52a9': 'https://api.github.com/repos/actions/cache/git/ref/tags/v6.1.0',
+  },
+  'actions/cache/save': {
+    '55cc8345863c7cc4c66a329aec7e433d2d1c52a9': 'https://api.github.com/repos/actions/cache/git/ref/tags/v6.1.0',
+  },
   'actions/upload-artifact': {
-    '043fb46d1a93c77aae656e7c1c64a875d1fc6a0a': 'https://api.github.com/repos/actions/upload-artifact/git/ref/tags/v7.0.1',
+    'cf430e030ddbb5b0abf93d22962f4752f3646cd9': 'https://api.github.com/repos/actions/upload-artifact/git/ref/tags/v7.0.2',
     'ea165f8d65b6e75b540449e92b4886f43607fa02': 'https://api.github.com/repos/actions/upload-artifact/git/ref/tags/v4.6.2',
   },
 };
@@ -50,7 +58,7 @@ function script(workflow, name) {
 }
 
 function inTemp(fn) {
-  const dir = mkdtempSync(join(tmpdir(), 'dg-ci-repro-'));
+  const dir = makeTempDir('dg-ci-repro-');
   try { return fn(dir); } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 

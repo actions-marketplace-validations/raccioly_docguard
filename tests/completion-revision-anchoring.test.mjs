@@ -22,12 +22,13 @@
  * @req docguard.completion-revision-anchoring#SC-004
  * @req docguard.completion-revision-anchoring#SC-005
  */
+import { makeTempDir } from './helpers/temp-dir.mjs';
 import { describe, it } from 'node:test';
 import { strict as assert } from 'node:assert';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { tmpdir } from 'node:os';
+
 import { completeSpec, planSpecCompletion, reanchorSpec } from '../cli/commands/specs.mjs';
 import { buildReconciliationPlan } from '../cli/scanners/reconciliation.mjs';
 import { projectSpecRegistry, readSpecRegistry, SPEC_REGISTRY_PATH } from '../cli/scanners/spec-registry.mjs';
@@ -44,7 +45,7 @@ const git = (dir, args) => execFileSync('git', [...FIXTURE_GIT, ...args], { cwd:
 
 /** Two approved, implemented specs with evidence, committed on `main`. */
 function fixture(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'docguard-anchor-'));
+  const dir = makeTempDir('docguard-anchor-');
   // Retry: a commit can leave a detached `git gc --auto` writing into .git.
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   git(dir, ['init', '-q', '-b', 'main']);
@@ -71,7 +72,19 @@ function fixture(t) {
   return dir;
 }
 
-const complete = (dir, id, since, extra = {}) => completeSpec(dir, {}, { id, since, write: true, reason: 'Reviewed in the fixture', ...extra }, { guardResult: passingGuard });
+// Every scenario in this file is a record as 0.48.0 wrote it, with no evidence blobs: the helper drops the
+// `Blobs:` segment a current `complete` adds (specs/101-completion-one-commit), which the registry digests.
+// tests/spec-completion-one-commit.test.mjs covers the records that carry them.
+function complete(dir, id, since, extra = {}) {
+  const result = completeSpec(dir, {}, { id, since, write: true, reason: 'Reviewed in the fixture', ...extra }, { guardResult: passingGuard });
+  if (result.applied) {
+    const spec = projectSpecRegistry(dir).registry.specs.find(entry => entry.specId === id);
+    const path = join(dir, spec.path);
+    writeFileSync(path, readFileSync(path, 'utf8').split('\n').map(line => (line.startsWith('- `') ? line.replace(/ Blobs: .*$/, '') : line)).join('\n'));
+    write(dir, SPEC_REGISTRY_PATH, `${JSON.stringify(projectSpecRegistry(dir).registry, null, 2)}\n`);
+  }
+  return result;
+}
 const recorded = (dir, id) => readSpecRegistry(dir).value.specs.find(s => s.specId === id).reviewed.reconciliation;
 const spr008 = dir => validateSpecRegistry(dir, {}).findings.filter(f => f.code === 'SPR008');
 
@@ -89,12 +102,20 @@ describe('several completions share one revision and one commit (FR-001, SC-001)
     assert.equal(projectSpecRegistry(dir).current, true);
   });
 
-  it('a change outside the lifecycle files still blocks', t => {
+  it('a change outside the lifecycle files and the spec\'s own evidence still blocks', t => {
+    const dir = fixture(t);
+    write(dir, 'src/beta.js', '/** @implements acme.beta#FR-001 */\nexport const beta = 2;\n');
+    const plan = completeSpec(dir, {}, { id: 'acme.alpha', since: 'HEAD~1' }, { guardResult: passingGuard });
+    assert.equal(plan.status, 'BLOCKED');
+    assert.match(plan.blockers.find(b => b.code === 'SPC001').message, /changed: src\/beta\.js/);
+  });
+
+  // docguard.completion-upkeep#FR-017 (amends the clean-tree rule): the spec's own committed evidence files may be modified.
+  it('an uncommitted edit of the spec\'s own evidence file does not block', t => {
     const dir = fixture(t);
     write(dir, 'src/alpha.js', '/** @implements acme.alpha#FR-001 */\nexport const alpha = 2;\n');
     const plan = completeSpec(dir, {}, { id: 'acme.alpha', since: 'HEAD~1' }, { guardResult: passingGuard });
-    assert.equal(plan.status, 'BLOCKED');
-    assert.match(plan.blockers.find(b => b.code === 'SPC001').message, /changed: src\/alpha\.js/);
+    assert.ok(!plan.blockers.some(b => b.code === 'SPC001' && /clean tracked/.test(b.message)), JSON.stringify(plan.blockers));
   });
 
   it('a spec prose edit outside the outcomes block still blocks', t => {
@@ -236,7 +257,7 @@ describe('a revision a squash merge discarded is reported and re-anchored (FR-00
 
   it('a shallow clone reports partial coverage instead of SPR008', t => {
     const { dir } = squashMerged(t);
-    const shallow = mkdtempSync(join(tmpdir(), 'docguard-anchor-shallow-'));
+    const shallow = makeTempDir('docguard-anchor-shallow-');
     t.after(() => rmSync(shallow, { recursive: true, force: true }));
     execFileSync('git', [...FIXTURE_GIT, 'clone', '-q', '--depth', '1', `file://${dir}`, shallow]);
     const result = validateSpecRegistry(shallow, {});
@@ -314,7 +335,7 @@ describe('completion records the outcome in the form the registry projects (FR-0
 describe('completion warns when its revision will not survive (FR-004)', () => {
   it('warns off the remote default branch, and not on it', t => {
     const dir = fixture(t);
-    const remote = mkdtempSync(join(tmpdir(), 'docguard-anchor-remote-'));
+    const remote = makeTempDir('docguard-anchor-remote-');
     t.after(() => rmSync(remote, { recursive: true, force: true }));
     git(remote, ['init', '-q', '--bare']);
     git(dir, ['remote', 'add', 'origin', remote]);

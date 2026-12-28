@@ -23,6 +23,7 @@ import { resolve as resolvePath, dirname as dn } from 'node:path';
 import { fileURLToPath as fp } from 'node:url';
 import { c } from '../shared.mjs';
 import { BLOCKER_CODES, CODES } from '../findings.mjs';
+import { requiredSectionsSentence } from '../authoring-contract.mjs';
 import { describeEvidenceForCode, evidenceForCode } from '../precision-evidence.mjs';
 
 const CLI_VERSION = JSON.parse(readFileSync(resolvePath(dn(fp(import.meta.url)), '..', '..', 'package.json'), 'utf-8')).version;
@@ -48,8 +49,9 @@ const EXPLAINERS = {
     triggers: [
       ['Missing required file', 'A canonical doc declared in your config doesn\'t exist on disk. Create it or remove it from `requiredFiles.canonical`.'],
       ['Missing agent file', 'No AGENTS.md or CLAUDE.md found. Create one — even a stub establishes the agent contract.'],
+      ['backup copy of a document', 'STR008: a file in a documentation directory is named like a backup (`ARCHITECTURE.md.bak`, `SECURITY copy.md`, `API (1).md`, `DATA-old.md`). DocGuard reads no backup as a document and never lets one stand in for a missing document, so it is a leftover: delete it (git keeps the history), add it to `.gitignore`, or, if it is a real document, rename it or list it in `fileKinds.own`. `docguard generate --force` writes a `.bak` beside the file it replaces. A document under an `archive/` folder leaves the document role without a warning.'],
     ],
-    example: 'docs-canonical/ARCHITECTURE.md, AGENTS.md, CHANGELOG.md all present',
+    example: 'docs-canonical/ARCHITECTURE.md, AGENTS.md, CHANGELOG.md all present, and no `ARCHITECTURE.md.bak` beside them',
     standard: 'CDD STANDARD (this project\'s STANDARD.md)',
   },
   docsSync: {
@@ -190,7 +192,7 @@ const EXPLAINERS = {
   },
   diffSuspicion: {
     title: 'Diff-Suspicion — docs describing code that just changed (DSP001)',
-    what: 'Change-driven. For each code file changed since the ref (`config.changedSinceRef`, else HEAD~1), flags a canonical doc or agent-instruction file that BOTH references the file (path/`module`) AND shares domain tokens that were removed/replaced in the diff. Deterministic diff-overlap rule (arXiv 2010.01625, F1 74.7); confidence:low.',
+    what: 'Change-driven. For each code file changed in the compared range (HEAD~1..HEAD; under `--changed-only`, `--since`, or HEAD to the working tree when tracked files have pending changes), flags a canonical doc or agent-instruction file that BOTH references the file (path/`module`) AND shares domain tokens that were removed/replaced in the diff. Words of a removed JS/TS/Python comment do not count. Deterministic diff-overlap rule (arXiv 2010.01625, F1 74.7); confidence:low.',
     why:  'A doc that talks about a symbol the code just deleted is the highest-signal, lowest-cost drift class — and it is exactly what whole-repo scans miss but a diff makes obvious.',
     triggers: [
       ['describes X, which just had … removed/changed', 'Re-read the doc against the current file; the removed symbols may now be wrong. Suppress the pairing if it is a false positive.'],
@@ -207,6 +209,53 @@ const EXPLAINERS = {
     ],
     example: 'API-REFERENCE.md backticks `getUserById` which was deleted three commits ago',
     standard: 'Outdated code-element reference detection (EMSE 2022)',
+  },
+  aidlc: {
+    title: 'AI-DLC — AWS AI-DLC records stay true after the workflow (AID001–AID004)',
+    what: 'Reads AWS AI-DLC workspaces (`aidlc/spaces/<space>/intents/<id>/`, legacy `aidlc-docs/`): a traceability `OK`/`Deferred` target path that no longer exists (AID001), a `GAP`/`ORPHAN` row left in a stage `aidlc-state.md` marks completed (AID002), a path a unit\'s source-manifest claims that was removed after the unit (AID003), and unreadable tables, manifests or escaping paths (AID004). Read-only; advisory by default.',
+    why: 'AI-DLC verifies traceability once, at each gate, with sensors that are advisory by default; nothing re-reads its records after the workflow ends. DocGuard runs on every change.',
+    triggers: [
+      ['was traced at the … gate, and … no longer exists', 'Point the requirement at the code that implements it now, or reopen it.'],
+      ['is GAP in …, a stage AI-DLC marks completed', 'Build the requirement, or record it Deferred/N/A with the reason.'],
+    ],
+    example: 'AC1.1.2 → src/auth/session.ts was OK at code-generation; session.ts was later deleted',
+    standard: 'AWS AI-DLC 2.11.2 record formats',
+  },
+  decisionRecords: {
+    title: 'Decision-Records — ADR status, supersession and unanswered questions (DEC001–DEC006)',
+    what: 'Reads ADRs (`## ADR-NNN` sections in one file, or one file per decision under adr/, adrs/ or decisions/): a missing or unknown status (DEC001), a link or index row naming an ADR no record defines (DEC002), one-way supersession (DEC003), superseded without a successor or the reverse (DEC004), an index status that disagrees with the record (DEC005). Also reports Spec Kit clarifications and `[Answer]:` tags left unanswered (DEC006). Advisory by default.',
+    why: 'A decision record is only useful if a reader can tell whether it is in force and what replaced it; a question asked and never answered means later artifacts were written on a guess.',
+    triggers: [
+      ['has no status / is not proposed, accepted, …', 'Add `**Status**: accepted` (or the right one of the five).'],
+      ['supersedes ADR-N, but ADR-N still reads accepted', 'Set the older ADR to superseded and add "Superseded by ADR-M".'],
+      ['question has no answer', 'Answer it in the clarification or `[Answer]:` line, then revisit what was written on a guess.'],
+    ],
+    example: 'ADR-007 says "Supersedes ADR-003" while ADR-003 is still Accepted',
+    standard: 'Nygard ADRs / MADR status lifecycle',
+  },
+  glossary: {
+    title: 'Glossary — one term for one concept (GLS001–GLS004)',
+    what: 'Reads the project glossary (`docs/GLOSSARY.md`, or the file `docs.glossary` names): a table with Use, Avoid and Meaning columns. Reports each document that uses an Avoid term in prose (GLS001, one finding per document and term), a row it cannot read (GLS002), rows that contradict each other (GLS003), and a project with no readable glossary (GLS004, informational). Code, links, quotes, the headings DocGuard requires, history files, specs/ and agent-instruction files are not checked.',
+    why: 'A document that names one concept two ways makes a reader, and an agent above all, think there are two concepts. Each project decides its own words, so the check reads the project\'s own table.',
+    triggers: [
+      ['is on the glossary\'s avoid list; use …', 'Replace the word with the Use term, or add `<!-- docguard:glossary allow <term> — reason -->` when it means something else.'],
+      ['No glossary found', 'Run `docguard init --with glossary`, then `docguard fix --doc glossary`.'],
+    ],
+    example: 'README.md says "config" on line 7; the glossary row is `| configuration | config | ... |`',
+    standard: 'ASD STE100 (one word for one concept)',
+  },
+  codeComments: {
+    title: 'Code-Comments — deterministic inline comment integrity (CMT001–CMT004)',
+    what: 'Checks source comments via AST + git diff (spec 127): JSDoc `@param` / Python docstring parameter mismatches against the function signature (CMT001), AST-verified commented-out code blocks (CMT002), and untouched multi-line leading prose comments above heavily modified functions (CMT003). Opt-in `codeComments.mode: "pointers-only"` (CMT004) flags free-form narrative prose blocks in favor of canonical docs + `@implements` pointers.',
+    why: 'Outdated inline comments actively mislead developers and cause LLM reasoning collapse; machine-verified pointers stay anchored while behavioral details live in canonical docs.',
+    triggers: [
+      ['JSDoc @param ... does not match / Python docstring parameter ... does not exist', 'Update or remove the stale parameter doc so it matches the actual function signature.'],
+      ['Commented-out code block', 'Delete the dead commented-out code and rely on git history.'],
+      ['Function ... changed ... while its ... leading comment stayed untouched', 'Update or delete the stale comment, or move behavioral prose to canonical docs with an `@implements <spec>#<REQ>` pointer.'],
+      ['Narrative comment block ... under `pointers-only` mode', 'Move behavioral prose to `docs-canonical/` or `specs/` and leave an `@implements` pointer in code.'],
+    ],
+    example: '`@param legacyTaxRate` on `function total(price, discount)` → CMT001',
+    standard: 'Canonical-Driven Development (spec 127)',
   },
   apiDocSmells: {
     title: 'API-Doc-Smells — Bloated / Lazy API documentation (APS001/APS002)',
@@ -264,7 +313,7 @@ const EXPLAINERS = {
   },
   documentLifecycle: {
     title: 'Document-Lifecycle — retired documents leave active AI context safely',
-    what: 'Scans Git-tracked Markdown for exact terminal lifecycle metadata, completed specs that merit review, and disagreement between the working tree and .docguard-archive.json. It does not infer that completed work is safe to retire.',
+    what: 'Scans Git-tracked Markdown for exact terminal lifecycle metadata, completed specs that merit review, and disagreement between the working tree and .docguard/archive.json (or .docguard-archive.json). It does not infer that completed work is safe to retire.',
     why: 'Historical specs and plans can mislead people and agents when they remain mixed with current intent. Retirement must preserve recovery evidence and avoid deleting still-referenced context.',
     triggers: [
       ['declares terminal lifecycle status', 'Review the document, its backreferences, and its replacement or evidence, then retire the explicit clean tracked path with `docguard retire --write`.'],
@@ -273,7 +322,7 @@ const EXPLAINERS = {
       ['Document lifecycle coverage is', 'Restore Git access, repair the retirement manifest, or make tracked Markdown readable before relying on the lifecycle result.'],
       ['recorded as retired but remains', 'Complete the recorded retirement or correct the manifest so active context and recovery metadata agree.'],
     ],
-    example: 'A superseded plan is absent from the working tree, recorded in .docguard-archive.json with a retained Git ref, and linked to its current replacement.',
+    example: 'A superseded plan is absent from the working tree, recorded in .docguard/archive.json (or .docguard-archive.json) with a retained Git ref, and linked to its current replacement.',
     standard: 'Canonical-Driven Development lifecycle and Git-backed recovery contract',
   },
   suppressions: {
@@ -290,7 +339,7 @@ const EXPLAINERS = {
   },
   specRegistry: {
     title: 'Spec-Registry — one lifecycle index for intent, delivery, and evidence',
-    what: 'Checks that every active spec has an immutable identity and that `.docguard-specs.json` exactly reflects spec artifacts, task counts, explicit test references, and archive tombstones while preserving reviewed lifecycle, lineage, and scope fields.',
+    what: 'Checks that every active spec has an immutable identity and that `.docguard/specs.json` (or `.docguard-specs.json`) exactly reflects spec artifacts, task counts, explicit test references, and archive tombstones while preserving reviewed lifecycle, lineage, and scope fields.',
     why: 'Agents need to know which intent is current and what evidence exists before they create another spec. A deterministic registry makes stale state visible without copying or rewriting requirement prose.',
     triggers: [
       ['registry is missing or stale', 'Run `docguard specs --write`, review the projection, and commit it with the relevant change.'],
@@ -302,7 +351,7 @@ const EXPLAINERS = {
   },
   docDependency: {
     title: 'Doc-Dependency — a reviewed doc section whose covered code changed',
-    what: 'For each `docguard:section` that declares `covers="path#symbol, …"`, compares the current fingerprint of every covered dependency (normalized JS/TS AST, Python `ast.dump`, file bytes, or a glob set) with the one `docguard review --accept` recorded in `.docguard-doc-lock.json`.',
+    what: 'For each `docguard:section` that declares `covers="path#symbol, …"`, compares the current fingerprint of every covered dependency (normalized JS/TS AST, Python `ast.dump`, file bytes, or a glob set) with the one `docguard review --accept` recorded in `.docguard/doc-lock.json` (or `.docguard-doc-lock.json`).',
     why: 'Freshness counts every commit in the repository; this names the one section whose code changed, and ignores formatting, comments and line moves. A same-size edit that line counts and file sizes cannot see is still caught.',
     triggers: [
       ['changed since the section was reviewed', 'Run the git diff the finding names, update the prose if it no longer holds, then `docguard review --accept <doc>#<id> --reason "<what you checked>"`.'],
@@ -315,13 +364,13 @@ const EXPLAINERS = {
   },
   requirementAnchors: {
     title: 'Requirement-Anchors — code→requirement tags that cite nothing, or were read below their exact tier',
-    what: 'Resolves every `@implements` / `@req` tag in a non-test source file to the code under it (the file, a qualified symbol, a statement or a route) and to the requirement it cites. Reports a tag whose requirement no spec or requirement document declares, and files anchored below their exact tier. Not applicable until the project commits `.docguard-anchor-lock.jsonl` or sets `anchors.enabled`.',
+    what: 'Resolves every `@implements` / `@req` tag in a non-test source file to the code under it (the file, a qualified symbol, a statement or a route) and to the requirement it cites. Reports a tag whose requirement no spec or requirement document declares, and files anchored below their exact tier. Not applicable until the project commits `.docguard/anchor-lock.jsonl` (or `.docguard-anchor-lock.jsonl`) or sets `anchors.enabled`.',
     why: 'A tag that names a requirement nobody declares is a dead link: the code claims intent the specs no longer state. A file the exact parser could not read is anchored less precisely, and saying so keeps a green result honest.',
     triggers: [
       ['which no spec or requirement document declares', 'Qualify the tag with the Spec ID that declares the requirement (`@implements acme.billing#FR-003`), fix the ID, or remove the tag.'],
       ['documents declare', 'Qualify the bare ID with its Spec ID.'],
       ['anchored at a lower tier', 'Install the missing parser (python3) or fix the file that does not parse; the anchors still count, less precisely.'],
-      ['The anchor cache was ignored', 'Untrack `.docguard/` with `git rm --cached -r .docguard`.'],
+      ['The anchor cache was ignored', 'Git tracks a file under `.docguard/` that is not a DocGuard state file or `.docguard/.gitignore`. Run `git rm --cached` on that file; the state files that `docguard upgrade --consolidate-state` moves into `.docguard/` stay committed.'],
       ['changed since it was', 'Read the change (the finding carries the git diff command), then `docguard anchors accept --link \'<key>\' --reason "<what you checked>"`. It is an error only under anchors.failOn reviewed-exact (the default) for a reviewed, exact-tier link at symbol, statement or route scope.'],
       ['changed its text since', 'Read the new requirement text against the code, then accept the link again.'],
       ['no tag anchors it any more', 'Restore the tag where the requirement is implemented, or `docguard anchors accept --remove \'<key>\' --reason "…"`.'],
@@ -340,6 +389,8 @@ const EXPLAINERS = {
       ['points at … which does not exist', 'Point it at the file that replaced it, or remove the reference.'],
       ['bytes of instructions', 'Narrow the scopes, move procedures into linked docs, or record an allowance in agentInstructions.allowances.'],
       ['reads `paths:`, not `globs:`', 'Rename the key to the one the harness reads.'],
+      ['differs from … at the same relative path (PSR007)', 'The same skill or command sits under two agent roots (`.claude/skills/x/SKILL.md`, `.agents/skills/x/SKILL.md`) and the copies differ. Make one the source and refresh or delete the other; the message says which was committed last. A DocGuard-installed copy is rewritten by `docguard upgrade --apply --schema-only` only in the folder DocGuard writes for the project; a copy elsewhere is written by no DocGuard command (copy the newer file over it, or delete it); two Spec Kit installs for different harnesses differ by design and are not reported.'],
+      ['share N% of their lines but are not identical (PSR008)', 'Two root instruction files (`AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md`) are hand-written copies that drifted. Keep one as the source and have the other import it (`@AGENTS.md`) or generate it with `docguard agents --sync`.'],
     ],
     example: '`.cursor/rules/api.mdc` with `globs: "src/api/**"` after `src/api/` moved reports PSR001.',
     standard: 'Canonical-Driven Development path-scoped agent rules (specs/033-path-scoped-rules)',
@@ -359,10 +410,10 @@ const EXPLAINERS = {
   },
   evidence: {
     title: 'Evidence — declared statements match bounded local sources',
-    what: 'Evaluates opt-in declarations in `.docguard-evidence.json`. Each declaration selects one exact statement under one Markdown heading, reads a bounded local JSON value, file collection, saved oasdiff report, or saved Buf report, and reports verified-within-scope, contradicted, stale, inconclusive, or unsupported.',
+    what: 'Evaluates opt-in declarations in `.docguard/evidence.json` (or `.docguard-evidence.json`). Each declaration selects one exact statement under one Markdown heading, reads a bounded local JSON value, file collection, saved oasdiff report, or saved Buf report, and reports verified-within-scope, contradicted, stale, inconclusive, or unsupported.',
     why: 'Structural checks can prove that documentation exists and is connected, but they cannot prove factual claims. Evidence declarations add reproducible checks for selected high-value statements without claiming that the whole document is accurate.',
     triggers: [
-      ['Evidence manifest is invalid', 'Validate `.docguard-evidence.json` against `schemas/docguard-evidence.schema.json`; unknown fields and ambiguous declarations fail closed.'],
+      ['Evidence manifest is invalid', 'Validate `.docguard/evidence.json` (or `.docguard-evidence.json`) against `schemas/docguard-evidence.schema.json`; unknown fields and ambiguous declarations fail closed.'],
       ['Declared evidence contradicts', 'Inspect the selected statement and source. Update the implementation when the canonical statement is still intended, or revise the statement through the normal reviewed documentation workflow.'],
       ['Declared evidence is stale', 'Regenerate the saved external-tool report from the declared inputs and update their SHA-256 digests.'],
       ['Declared evidence is inconclusive', 'Repair the missing or ambiguous heading/statement, unreadable source, unsafe collection, or malformed saved report before relying on the declaration.'],
@@ -383,7 +434,8 @@ const EXPLAINERS = {
     // distinct check (required headings, not file existence) with its own
     // warning + N/A marker — so it gets its own explainer.
     title: 'Doc Sections — each canonical doc has its required headings',
-    what: 'For each canonical doc, verifies the required `##` sections exist as real headings: ARCHITECTURE.md (System Overview, Component Map, Tech Stack), DATA-MODEL.md (Entities), SECURITY.md (Authentication, Secrets Management), TEST-SPEC.md (Test Categories, Coverage Rules), ENVIRONMENT.md (Environment Variables, Setup Steps). The DATA-MODEL and ENVIRONMENT requirements relax automatically for CLI/library projects.',
+    // docguard.authoring-contract#FR-002: the list comes from the registry STR003 reads.
+    what: `For each canonical doc, verifies the required \`##\` sections exist as real headings (synonyms and numbered arc42 headings count): ${requiredSectionsSentence()}. A profile can require more (STR007, advisory).`,
     why:  'A canonical doc that exists but lacks its sections is an empty shell — the section structure is what makes it a reliable memory anchor for humans and agents.',
     triggers: [
       ['unedited scaffold', 'STR006: the document holds nothing beyond the template `docguard init` wrote it from (comments, empty cells, the Metadata table, dates). Write it, run `docguard generate --plan --write` for code-derived sections, or own an intentionally blank document with `<!-- docguard:section scaffold n/a — reason -->` (any reasoned section N/A marker owns it). A placeholder owner or unchosen status alone is not reported. Until then scores treat the document as unfinished: docQuality counts none of its checks, ALCOA+ Legible is a gap, and Machine markers does not count it as marked.'],
@@ -516,6 +568,10 @@ export const DISPLAY_NAMES = {
   diffSuspicion: 'Diff-Suspicion',
   referenceExistence: 'Reference-Existence',
   apiDocSmells: 'API-Doc-Smells',
+  decisionRecords: 'Decision-Records',
+  aidlc: 'AI-DLC',
+  glossary: 'Glossary',
+  codeComments: 'Code-Comments',
 };
 
 /** Collapse a key / display name to a comparable form: lowercase, alnum only. */

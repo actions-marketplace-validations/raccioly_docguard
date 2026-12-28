@@ -57,6 +57,38 @@ function parseLocation(location) {
 }
 
 /**
+ * A validator that could not run is an unsuccessful execution, and one that
+ * could not decide is a warning about the run, not a result: SARIF keeps both
+ * apart from findings so a consumer never reads them as clean or as defects.
+ * A result without a verdict (older JSON piped in) adds nothing.
+ * @implements docguard.verdict-contract#FR-013
+ */
+function invocationFor(validators, strict = null) {
+  const toolExecutionNotifications = [];
+  // specs/097 FR-015: under strict a validator that applies and examined nothing
+  // (`empty`) is reported the way `inconclusive` is: a warning about the run,
+  // with its cause and fix, never a clean result and never a finding.
+  const unexamined = new Map((strict?.unexamined || []).map(u => [u.validator, u]));
+  for (const v of validators) {
+    const u = unexamined.get(v.key);
+    const strictEmpty = v.verdict === 'empty' && u;
+    // FR-021: documents left unexamined by a validator that examined others (its verdict is pass or fail).
+    const documents = u?.documents?.length && u.blocking && !strictEmpty && v.verdict !== 'blocked' && v.verdict !== 'inconclusive';
+    if (v.verdict !== 'blocked' && v.verdict !== 'inconclusive' && !strictEmpty && !documents) continue;
+    const fix = u?.howToConfigure ? ` To fix: ${u.howToConfigure}` : '';
+    const cause = u?.cause ? ` (${u.cause})` : '';
+    toolExecutionNotifications.push({
+      level: v.verdict === 'blocked' ? 'error' : 'warning',
+      descriptor: { id: String(v.key || v.name || 'unknown') },
+      message: { text: documents
+        ? `${v.name || v.key} did not examine ${u.documents.length} document(s)${cause}: ${u.reason}${fix}`
+        : `${v.name || v.key} is ${v.verdict}${cause}: ${v.applicability?.reason || 'no reason recorded'}${fix}` },
+    });
+  }
+  return { executionSuccessful: !validators.some(v => v.verdict === 'blocked'), toolExecutionNotifications };
+}
+
+/**
  * Convert a runGuardInternal() result into a SARIF 2.1.0 log object.
  *
  * @param {object} guardData - the guard JSON contract ({findings, validators, ...})
@@ -118,6 +150,10 @@ export function toSarif(guardData, opts = {}) {
       if (loc.line) physicalLocation.region = { startLine: loc.line };
       result.locations = [{ physicalLocation }];
     }
+    // docguard.file-kinds#FR-014: the other paths of identical mirrors (or both sides of a drift) are related locations.
+    if (Array.isArray(f.mirrors) && f.mirrors.length > 1) {
+      result.relatedLocations = f.mirrors.slice(1).map((path, id) => ({ id, physicalLocation: { artifactLocation: { uri: String(path).replace(/\\/g, '/'), uriBaseId: 'SRCROOT' } }, message: { text: 'mirror of the finding' } }));
+    }
     // Every channel, on every result. Emitting `confidence` only when it was
     // 'low' left a consumer unable to tell a high-confidence finding from one
     // whose field was absent, and `disposition` was dropped entirely — so a
@@ -132,6 +168,7 @@ export function toSarif(guardData, opts = {}) {
       evidence: f.evidence && f.evidence.status === 'measured' ? 'measured' : 'not-measured',
       parserTier: typeof f.parserTier === 'string' ? f.parserTier : 'not-applicable',
       reportable: !!f.reportable,
+      ...(f.context === 'product' || f.context === 'test-path' ? { context: f.context } : {}),
       ...(f.suggestion && f.suggestion.kind ? { suggestionKind: f.suggestion.kind } : {}),
     };
     return result;
@@ -147,6 +184,7 @@ export function toSarif(guardData, opts = {}) {
       },
     },
     results,
+    invocations: [invocationFor(guardData.validators || [], guardData.strict || null)],
   };
 
   if (opts.projectDir) {

@@ -34,6 +34,7 @@
  *
  * @typedef {Object} Finding
  * @property {string}      code          Stable code, e.g. 'SEC001' (see CODES).
+ * @property {'product'|'test-path'|'demo'} [context]  Where the evidence sits; set by Security for SEC001-SEC006 (`demo`: a demo-named value in a demo, seed, fixture, example or sample path, specs/117).
  * @property {string}      validator     Owning validator key.
  * @property {'error'|'warn'} severity    Does CI block? (intrinsic; policy may reweight)
  * @property {'high'|'low'} confidence   How sure the detector is of its OBSERVATION.
@@ -42,7 +43,7 @@
  *                                       channels below (docguard.calibrated-finding-channels).
  * @property {'act'|'escalate'} disposition  Who decides. 'act' = DocGuard asserts a
  *                                       defect and names the correction; 'escalate' =
- *                                       DocGuard reports a signal whose judgement belongs
+ *                                       DocGuard reports a signal whose judgment belongs
  *                                       to the reader. Orthogonal to severity and confidence:
  *                                       a certain observation can still be an escalation
  *                                       (FRS002: the commit count is a fact; staleness is not).
@@ -51,8 +52,11 @@
  *                                       codes; it is never inherited from a sibling code.
  * @property {ParserTier}  parserTier    Which analyzer tier produced the evidence. Computed
  *                                       at run time; 'not-applicable' for doc-only findings.
- * @property {string}      message       Concise, NO ansi colour.
+ * @property {string}      message       Concise, NO ansi color.
  * @property {string|null} location      'path:line' or 'path'. Always a string or null.
+ * @property {string[]} [mirrors]       Present only for mirror copies (AGENTS.md, CLAUDE.md, a skill under two agent roots), in report
+ *                                       order with `location` first: every path that carries the same finding when identical copies
+ *                                       collapse into one; for PSR007 and PSR008, every copy on either side of the drift.
  * @property {Suggestion|null} suggestion
  * @property {boolean}     reportable    Surface in `docguard feedback`: true when the code is
  *                                       unmeasured OR confidence is low — so the feedback
@@ -64,7 +68,7 @@
  *
  * @typedef {Object} FindingEvidence
  * @property {'measured'|'not-measured'} status
- * @property {number}  [n]                Labelled findings behind the estimate.
+ * @property {number}  [n]                Labeled findings behind the estimate.
  * @property {number|null} [precision]    Point estimate ONLY when n meets the published floor.
  * @property {number[]} [precisionInterval]  Wilson 95% [lower, upper].
  * @property {boolean} [quotable]
@@ -74,6 +78,13 @@
 
 import { readFileSync } from 'node:fs';
 import { evidenceForCode, PRECISION_EVIDENCE } from './precision-evidence.mjs';
+import { isExpired, splitWaiverMetadata } from './waiver-metadata.mjs';
+import { labelHelp, labelIdLists } from './shared-labels.mjs';
+import { CANONICAL_SECTIONS } from './authoring-contract.mjs';
+
+// Generated from the registries, so the finding help cannot drift from what the validators accept (spec 104 FR-024).
+const STR003_IDS = Object.values(CANONICAL_SECTIONS).flat().filter(section => section.required).map(section => section.id);
+const LABEL_IDS = labelIdLists();
 
 /**
  * Stable finding-code registry. `docguard explain <CODE>` reads this, and
@@ -90,7 +101,7 @@ export const CODES = {
   SEC001: {
     validator: 'security',
     title: 'Hardcoded password',
-    help: 'A `password`/`passwd`/`pwd` assignment with a quoted literal value (8+ chars). A password label is skipped: a capitalised word for "password" in a common language (`Password`, `Contraseña`, `Mot de passe`, `パスワード`), a short letter-only phrase containing one (`Confirm Password`), or the key\'s own words, unless the key is an all-caps constant such as `DB_PASSWORD`. Other natural-language UI copy or validation messages are flagged low-confidence; suppress inline if the value is not a credential.',
+    help: 'A `password`/`passwd`/`pwd` assignment with a quoted literal value (8+ chars). A password label is skipped: a capitalized word for "password" in a common language (`Password`, `Contraseña`, `Mot de passe`, `パスワード`), a short letter-only phrase containing one (`Confirm Password`), or the key\'s own words, unless the key is an all-caps constant such as `DB_PASSWORD`. Other natural-language UI copy or validation messages are flagged low-confidence; suppress inline if the value is not a credential. A value that names itself a placeholder (`placeholder`, `synthetic`, `not-a-real`, `notreal`, `dummy`, `changeme`, `change-me`, or one repeated character) is not reported. Every SEC001-SEC006 finding carries `context: product`, `test-path` or `demo`; `demo` (a warning) means both the value and the file say demo or sample data, such as `demo-studio` in `demo/seed.mjs`. Under strict, one in product code fails by default (opt out by setting `productSecrets` to `warn` in the object form of `enforcement`), and one in a `test-path` is a warning and never gating.',
     suppress: '// docguard:ignore SEC001 — UI copy, not a credential',
   },
   SEC002: {
@@ -135,6 +146,13 @@ export const CODES = {
     help: 'The secret scan matched zero source files — usually a too-broad ignore config or a wrong sourceRoot. A scan that checks nothing is a dangerous false ✅.',
     suppress: null,
   },
+  SEC012: {
+    validator: 'security',
+    title: 'Recognized files not scanned for secrets',
+    help: 'The secret scan read some files but left out files in a language DocGuard recognizes and has no secret rule for (DataWeave, LWC templates and others): the message counts them by language and `guard --format json` lists them under `unanalyzed`. Informational: it never changes the exit code. Review those files for credentials another way (specs/108-analysis-disclosure).',
+    defaultLevel: 'info',
+    suppress: null,
+  },
   // ── v0.29 findings-migration tranche (structure / changelog / metrics) ──
   STR001: {
     validator: 'structure',
@@ -151,7 +169,7 @@ export const CODES = {
   STR003: {
     validator: 'docSections',
     title: 'Missing required doc section',
-    help: 'A canonical doc exists but lacks a section its document type requires. Add the section — or, if it is genuinely not applicable, own the absence with an inline marker: `<!-- docguard:section <slug> n/a — reason -->`.',
+    help: 'A canonical doc exists but lacks a section its document type requires. The doc is read where its role resolves: a `docs.roles` mapping, the `docs-canonical/` default, or the one same-named entry of `requiredFiles.canonical` (spec 093). Add the section — or, if it is genuinely not applicable, own the absence with an inline marker: `<!-- docguard:section <slug> n/a — reason -->`. A document in another language is read by id: set `docs.language` (a BCP 47 tag; `pt` and `es` ship heading sets, `docs.labelAliases` adds your own wording), or put `<!-- docguard:heading <id> -->` on the line under the heading (spec 104; `docguard explain STR009` lists the ids).' + labelHelp(STR003_IDS),
     suppress: '<!-- docguard:section <slug> n/a — reason -->',
   },
   STR004: {
@@ -173,10 +191,29 @@ export const CODES = {
     help: 'A canonical doc holds nothing a reader wrote beyond the template `docguard init` created it from: every line is template text, an HTML-comment placeholder, an empty table cell, the Metadata table or a date. It scores as unfinished in docQuality, ALCOA+ Legible and Machine markers. Write the document (or run `docguard generate --plan --write`, which fills code-derived sections), or — if it is intentionally blank — own it with `<!-- docguard:section scaffold n/a — reason -->` (any reasoned section N/A marker owns the document, and it is then scored as written). A placeholder owner or unchosen status alone is not reported: `generate --plan --write` leaves both. A document that `docs.roles` remaps is compared with the template of its role.',
     suppress: '<!-- docguard:section scaffold n/a — reason -->',
   },
+  STR007: {
+    validator: 'docSections',
+    defaultLevel: 'info',
+    title: 'Section the active profile requires is missing',
+    help: 'A profile can require sections beyond the canonical ones (the `enterprise-ai` profile requires Risk Assessment and Threat Model in SECURITY.md; `requiredSections` in `.docguard.json` adds more). Add the heading, or own its absence with `<!-- docguard:section <slug> n/a — reason -->`. Informational by default (spec 082): it never changes the exit code unless `findingSeverity.STR007` says so. A heading that is one of the canonical labels also resolves by `docs.language`, `docs.labelAliases` or a `<!-- docguard:heading <id> -->` marker, as STR003 does.',
+    suppress: '<!-- docguard:section <slug> n/a — reason -->',
+  },
+  STR008: {
+    validator: 'structure',
+    title: 'Backup copy of a document in a documentation directory',
+    help: 'A file inside a documentation directory (`docs`, `docs-canonical`, `docs-implementation`, `documentation`, `doc`, at any depth) is named like a backup of a document: `ARCHITECTURE.md.bak`, `.orig`, `.backup`, a trailing `~`, `SECURITY copy.md`, `API (1).md`, `DATA-old.md` or `DATA.old.md`. DocGuard reads no backup as a document (it is not a canonical document, not reviewed by Freshness, not read for cross-references, not listed by `docguard llms`) and never lets one stand in for a missing role document, so it is dead weight that can still mislead a reader. `docguard generate --force` and `docguard init --force` write a `.bak` beside the file they replace. Delete it (git keeps the history), add it to `.gitignore`, or, if it is a real document, rename it or list it in `fileKinds.own`. A document below an `archive/`, `old/`, `backup/` or `deprecated/` folder of a documentation directory also leaves the document role, but only the file name makes this finding: an archive is usually kept on purpose. `guard --format json` lists what was left out under `files.kinds.excluded.backup`. The finding reads tracked files only, so an ignored `.bak` is not reported; the first ten are listed, then a count. DocGuard keeps the first `.bak` of a file, and adds a timestamped copy (`<file>.<timestamp>.bak`) only when a later write would replace content that neither HEAD nor another timestamped copy holds. It never deletes a backup. To remove old timestamped copies, list them with `git status --ignored`, check that you need none, and delete them.',
+    suppress: null,
+  },
+  STR009: {
+    validator: 'docSections',
+    title: 'Heading marker that cannot work as written',
+    help: 'A `<!-- docguard:heading <id> -->` comment on the line under a heading is the language-neutral way to say which required section that heading is, whatever language it is written in (spec 104; `docs.language` in `.docguard.json` also selects built-in Portuguese and Spanish headings, and `docs.labelAliases` adds your own). This finding means a marker cannot do that: its id is not one of the closed list. Heading ids (a marker may name these): `' + LABEL_IDS.headings.join(', ') + '`. Word ids (docs.labelAliases only, no marker): `' + LABEL_IDS.words.join(', ') + '`, a second heading carries the same id (the first counts), its heading is the English label of a different id (the marker wins, so the other id stays unsatisfied), or it is not on the next non-blank line under a heading (after prose, inside a code fence, inside a larger comment) although it names a valid id. Fix the id, or move the marker directly under its heading. A marker in a project with no `docs.language` still satisfies its id. Advisory (a warning).',
+    suppress: null,
+  },
   CHG001: {
     validator: 'changelog',
     title: 'Missing [Unreleased] section',
-    help: 'Keep a Changelog format expects an [Unreleased] section where in-progress work accumulates before each release. `docguard fix --write` inserts one.',
+    help: 'Keep a Changelog format expects an [Unreleased] section where in-progress work accumulates before each release. `docguard fix --write` inserts one (in the language of docs.language, with its marker).' + labelHelp(['unreleased']),
     suppress: null,
   },
   CHG002: {
@@ -194,7 +231,7 @@ export const CODES = {
   MET001: {
     validator: 'metricsConsistency',
     title: 'Documented count drifted from DocGuard meta-count',
-    help: 'A docguard-bound "N checks/validators" number in a doc no longer matches the tool\'s actual count. `docguard fix --write` rewrites it (fail-closed: only docguard-bound lines, with provenance).',
+    help: 'A docguard-bound "N checks/validators" number in a doc no longer matches the tool\'s actual count. "1,183 checks" reads as 1183; a ratio ("8/8 checks") or an identifier ("FR-365 checks") is not a count. `docguard fix --write` rewrites it, keeping the doc\'s digit grouping (fail-closed: only docguard-bound lines, with provenance).',
     suppress: null,
   },
   MET002: {
@@ -206,7 +243,7 @@ export const CODES = {
   MET003: {
     validator: 'metricsConsistency',
     title: 'Documented test count is below the declared test cases',
-    help: 'A line about the project\'s own test suite ("npm test # N tests", "N tests passing") states fewer tests than the test files declare. The declared count is a static lower bound of what the runner reports (cases generated in loops are not expanded), so a smaller documented number is stale for certain, but the true number is only known by running the suite. Run it and update the count by hand; there is no mechanical fix.',
+    help: 'A line about the project\'s own test suite ("npm test # N tests", "N tests passing") states fewer tests than the test files declare. An identifier ("FR365 tests") and a count of something else ("20 test files", "3 test suites") are not test-case counts. The declared count is a static lower bound of what the runner reports (cases generated in loops are not expanded), so a smaller documented number is stale for certain, but the true number is only known by running the suite. Run it and update the count by hand; there is no mechanical fix.',
     suppress: null,
   },
   MET004: {
@@ -215,22 +252,65 @@ export const CODES = {
     help: 'A document (including the Spec Kit constitution) states how many runtime dependencies the project has ("zero runtime dependencies", "Dependencies: None", "one npm dependency"), and package.json `dependencies` declares a different number. Only qualified wording counts, so "no dependencies between modules" is never compared. The claim may be stale, or a dependency may have been added that the project promised not to take: decide which side is wrong. There is no mechanical fix.',
     suppress: null,
   },
+  MET005: {
+    validator: 'metricsConsistency',
+    title: 'Documented minimum Node.js version disagrees with engines.node',
+    help: 'A document states a minimum Node.js version ("Node.js 20+", "Node ≥ 20", "Node 20 or later") and `engines.node` in package.json names a different minimum major. One of them is stale: decide which, and change the other (specs/109-documented-quantities).',
+    suppress: null,
+  },
+  MET006: {
+    validator: 'metricsConsistency',
+    title: 'Documented duration exceeds the CI budget for the same command',
+    help: 'A document says a package-script command (`npm test`, `npm run lint`) takes longer than the budget CI gives that command (a `*_BUDGET_MS`/`*_TIMEOUT_MS` env var or `timeout-minutes` on the step or job that runs it). A run as long as the document says would fail in CI, so the number or the budget is wrong (specs/109-documented-quantities).',
+    suppress: null,
+  },
+  MET007: {
+    validator: 'metricsConsistency',
+    title: 'CI budget is ten times or more the documented duration',
+    help: 'A CI budget is a ceiling, not a duration, so a budget far above the documented time is not a contradiction. At ten times or more it is evidence that the documented number may be stale: time the command and update the document, or lower the budget. Informational; it never changes the exit code (specs/109-documented-quantities).',
+    defaultLevel: 'info',
+    suppress: null,
+  },
   FRS001: {
     validator: 'freshness',
     title: 'Document review signal unavailable',
-    help: 'No committed update or dated review signal was found. Review the document’s intended behavior and implementation before recording a review date. An approved status is an author signal, not semantic verification.',
+    help: 'No committed update or dated review signal was found. Review the document’s intended behavior and implementation before recording a review date. An approved status is an author signal, not semantic verification. Agent-instruction documents come from one role (spec 094): root AGENTS.md, CLAUDE.md, GEMINI.md, `.github/copilot-instructions.md`, configured `requiredFiles.agentFile`, nested AGENTS/CLAUDE/GEMINI files, and harness rules and skills. A pointer file (a body of at most 6 lines, at most 2 of them naming no file, that imports a file or names another agent-instruction document, such as `Follow AGENTS.md` or `@AGENTS.md`) is reviewed through its target and gets no finding of its own; a copy installed by Spec Kit, a Spec Kit extension, DocGuard or a tool that marks it `<!-- generated by <tool> -->` is reviewed upstream (PSR005 checks a Spec Kit copy still matches its install manifest).',
     suppress: null,
   },
   FRS002: {
     validator: 'freshness',
     title: 'Document review due after repository activity',
-    help: 'At least 10 code commits followed the document update or review. This repository-wide heuristic does not prove the document is stale. Review its purpose, intended behavior and relevant code before deciding which side needs a change.',
+    help: 'At least 10 code commits followed the document update or review. This repository-wide heuristic does not prove the document is stale. Review its purpose, intended behavior and relevant code before deciding which side needs a change. Agent-instruction documents come from one role (spec 094): root AGENTS.md, CLAUDE.md, GEMINI.md, `.github/copilot-instructions.md`, configured `requiredFiles.agentFile`, nested AGENTS/CLAUDE/GEMINI files, and harness rules and skills. A pointer file (a body of at most 6 lines, at most 2 of them naming no file, that imports a file or names another agent-instruction document, such as `Follow AGENTS.md` or `@AGENTS.md`) is reviewed through its target and gets no finding of its own; a copy installed by Spec Kit, a Spec Kit extension, DocGuard or a tool that marks it `<!-- generated by <tool> -->` is reviewed upstream (PSR005 checks a Spec Kit copy still matches its install manifest).',
+    suppress: null,
+  },
+  FRS006: {
+    validator: 'freshness',
+    title: 'Agent instructions name a file that changed since their review',
+    help: 'An agent-instruction document (AGENTS.md, CLAUDE.md, GEMINI.md, Copilot instructions, an authored skill or rule) names a file in backticks, a link or a path, and at least `freshness.referenceShare` (default 0.5) of that file\'s current lines were added since the document was reviewed. The review point is a recorded review (`docguard review --accept <doc>`), whose fingerprint must also have changed, or else the `docguard:last-reviewed` marker; a line of the document edited after the review is measured from that edit. Directories, vendored copies, other documents, test/fixture/example paths, changelogs, lockfiles, claims/evidence JSON, DocGuard state files, generated files and files under 20 lines are not measured. Read what the document says about each named file against the file now, update it, and record the review. Agent instructions are executed by every session, so this is reported for that role only; canonical documents carry the same evidence on FRS002 (spec 095). Make it fail the build with `findingSeverity: { "FRS006": { "agent-instruction": "high" } }`.',
+    suppress: null,
+  },
+  FRS007: {
+    validator: 'freshness',
+    title: 'Agent instructions never mention surface added since their review',
+    help: 'A package script (`package.json` `scripts`) or a top-level directory was added after the agent-instruction document\'s review point, and neither the document nor a pointer file that points to it mentions it (`npm run <name>`, `` `<name>` ``, or the directory as a whole word). Surface that existed at the review is not reported: this is about what changed, not about completeness. Decide whether agents need to know about it, say so, and record the review with `docguard review --accept <doc>` (spec 095).',
+    suppress: null,
+  },
+  FRS009: {
+    validator: 'freshness',
+    title: 'Review date advanced without a recorded review',
+    help: 'A document\'s `docguard:last-reviewed` marker is later than its recorded review, and the commit that set it changed nothing else in the document. A date alone does not say what was checked, so staleness is still measured from the recorded review. If the document was reviewed, record it with `docguard review --accept <doc> --reason "…"` (spec 095).',
+    suppress: null,
+  },
+  FRS010: {
+    validator: 'freshness',
+    title: 'Recorded document reviews cannot be read',
+    help: '`.docguard/doc-reviews.json` (or `.docguard-doc-reviews.json`) is not valid JSON, has an unsupported `schemaVersion`, or has a field outside the schema. Every recorded review is then unusable, so this fails instead of reading as "no reviews". Restore the file from git, or delete it and record the reviews again. A new field belongs under an `extensions` object (top level or per document), which every reader ignores (spec 095).',
     suppress: null,
   },
   FRS003: {
     validator: 'freshness',
     title: 'Document review due after elapsed repository history',
-    help: 'The document update or review predates the latest code change by more than 30 days. This repository-wide heuristic does not establish drift. Review relevance and intent before changing documentation or code.',
+    help: 'The document update or review predates the latest code change by more than 30 days. This repository-wide heuristic does not establish drift. Review relevance and intent before changing documentation or code. Agent-instruction documents come from one role (spec 094): root AGENTS.md, CLAUDE.md, GEMINI.md, `.github/copilot-instructions.md`, configured `requiredFiles.agentFile`, nested AGENTS/CLAUDE/GEMINI files, and harness rules and skills. A pointer file (a body of at most 6 lines, at most 2 of them naming no file, that imports a file or names another agent-instruction document, such as `Follow AGENTS.md` or `@AGENTS.md`) is reviewed through its target and gets no finding of its own; a copy installed by Spec Kit, a Spec Kit extension, DocGuard or a tool that marks it `<!-- generated by <tool> -->` is reviewed upstream (PSR005 checks a Spec Kit copy still matches its install manifest).',
     suppress: null,
   },
   FRS004: {
@@ -266,7 +346,7 @@ export const CODES = {
   DDF001: {
     validator: 'docsDiff',
     title: 'Tech Stack drift',
-    help: 'The tech named in docs-canonical/ARCHITECTURE.md and the technologies the code shows disagree. The code side reads the dependency manifests of every ecosystem (package.json across the monorepo, pyproject/requirements, go.mod, Gemfile, Cargo.toml, composer.json, *.csproj, Maven/Gradle), a Dockerfile or compose file, and .tf files; DynamoDB and Docker are also found from unambiguous source text in product files (a DynamoDB API target or endpoint, `docker run`/`build`/`compose` in a script, Makefile or CI workflow, a compose file), and the message names that file. A documented technology is reported missing only where a manifest could have shown it (see docs/reference/languages.md); a project with no manifest is not checked. Drift is two-sided — document the new tech or remove the stale entries after checking which side is wrong. A technology is not read as documented when a negator governs it (`no CDK, Terraform or Pulumi stacks` negates every item of the list; `No Docker, Express serves the API` negates Docker only), when a removal or migration verb takes it as its object (`removed Terraform`, `migrated off Terraform`, `was replaced by` — but not `removed all Redis keys`), or when it appears under a Revision History, Changelog or Release Notes heading, which describe past state.',
+    help: 'The tech named in docs-canonical/ARCHITECTURE.md and the technologies the code shows disagree. The code side reads the dependency manifests of every ecosystem (package.json across the monorepo, pyproject/requirements, go.mod, Gemfile, Cargo.toml, composer.json, *.csproj, Maven/Gradle), a Dockerfile or compose file, and .tf files; DynamoDB and Docker are also found from unambiguous source text in product files (a DynamoDB API target or endpoint, `docker run`/`build`/`compose` in a script, Makefile or CI workflow, a compose file), and the message names that file. A documented technology is reported missing only where a manifest could have shown it (see https://raccioly.github.io/docguard/reference/languages.html); a project with no manifest is not checked. Drift is two-sided — document the new tech or remove the stale entries after checking which side is wrong. A technology is not read as documented when a negator governs it (`no CDK, Terraform or Pulumi stacks` negates every item of the list; `No Docker, Express serves the API` negates Docker only), when a removal or migration verb takes it as its object (`removed Terraform`, `migrated off Terraform`, `was replaced by` — but not `removed all Redis keys`), or when it appears under a Revision History, Changelog or Release Notes heading, which describe past state.',
     suppress: null,
   },
   DDF002: {
@@ -302,7 +382,7 @@ export const CODES = {
   DCV005: {
     validator: 'docsCoverage',
     title: 'README missing a standard section',
-    help: 'README.md lacks a section every well-documented project needs — Installation, Usage, or License (Standard README spec). Add the missing section.',
+    help: 'README.md lacks a section every well-documented project needs — Installation, Usage, or License (Standard README spec). Add the missing section. In another language, `docs.language` (`pt` and `es` ship the headings), `docs.labelAliases` or `<!-- docguard:heading installation -->` (or `usage`, `license`) under the heading satisfies it.' + labelHelp(['installation', 'usage', 'license']),
     suppress: null,
   },
   DCV006: {
@@ -326,19 +406,19 @@ export const CODES = {
   ENV001: {
     validator: 'environment',
     title: 'Missing setup section in ENVIRONMENT.md',
-    help: 'ENVIRONMENT.md lacks both a Prerequisites and a Setup Steps heading. Headings match as STR003 matches them: any case, section numbers allowed, synonyms such as "Getting Started" accepted. Add a Setup Steps section describing how to get the project running from a fresh clone.',
+    help: 'ENVIRONMENT.md lacks both a Prerequisites and a Setup Steps heading. Headings match as STR003 matches them: any case, section numbers allowed, synonyms such as "Getting Started" accepted. Add a Setup Steps section describing how to get the project running from a fresh clone. In another language, `docs.language`, `docs.labelAliases` or `<!-- docguard:heading setup-steps -->` (or `prerequisites`) under the heading satisfies it, as for STR003.',
     suppress: null,
   },
   ENV002: {
     validator: 'environment',
     title: 'Missing Environment Variables section',
-    help: 'ENVIRONMENT.md has no Environment Variables heading (matched as STR003 matches headings: any case, section numbers allowed, synonyms such as "Env Vars" accepted; "Environment" and "Configuration" only as the whole heading or followed by a word such as "Reference", "Variables" or "(.env)", so "Configuration Files" or "Production environment" does not count). Add the section and document each variable the app reads — backticked names or a pipe table both count.',
+    help: 'ENVIRONMENT.md has no Environment Variables heading (matched as STR003 matches headings: any case, section numbers allowed, synonyms such as "Env Vars" accepted; "Environment" and "Configuration" only as the whole heading or followed by a word such as "Reference", "Variables" or "(.env)", so "Configuration Files" or "Production environment" does not count). Add the section and document each variable the app reads — backticked names or a pipe table both count. In another language, `docs.language`, `docs.labelAliases` or `<!-- docguard:heading environment-variables -->` under the heading satisfies it, as for STR003.',
     suppress: null,
   },
   ENV003: {
     validator: 'environment',
     title: 'Env vars used in code but undocumented',
-    help: "Variables read in code (process.env / import.meta.env, os.environ, os.Getenv, ENV[...], System.getenv, Spring ${X} placeholders, and the C#, PHP and Rust forms) were not found in ENVIRONMENT.md or .env.example. Document each listed variable in the doc, or add it to .env.example — either counts as documentation.",
+    help: "Variables read in code (process.env / import.meta.env, os.environ, os.Getenv, ENV[...], System.getenv, Spring ${X} placeholders, and the C#, PHP and Rust forms) were not found in ENVIRONMENT.md or .env.example. Document each listed variable in the doc, or add it to .env.example — either counts as documentation. Operating-system variables (PATH, HOME, TMPDIR, USER, LANG and the like) are skipped in code as in the doc: they are not application configuration.",
     suppress: null,
   },
   ENV004: {
@@ -524,19 +604,19 @@ export const CODES = {
   SPK003: {
     validator: 'specKit',
     title: 'spec.md quality issue',
-    help: 'A spec.md is missing a mandatory template element: a required section (User Scenarios, Requirements, Success Criteria), FR-/REQ- requirement IDs, or SC- success-criteria IDs. A defect spec can opt into the narrower bugfix shape (Root Cause + Fix required instead) with the inline marker.',
+    help: 'A spec.md is missing a mandatory template element: a required section (User Scenarios, Requirements, Success Criteria), FR-/REQ- requirement IDs, or SC- success-criteria IDs. A defect spec can opt into the narrower bugfix shape (Root Cause + Fix required instead) with the inline marker.' + labelHelp(['user-scenarios', 'requirements', 'success-criteria', 'root-cause', 'fix']),
     suppress: '<!-- docguard:spec-type bugfix -->',
   },
   SPK004: {
     validator: 'specKit',
     title: 'plan.md quality issue',
-    help: 'A plan.md is missing a mandatory section (Summary, Technical Context, or Project Structure) per spec-kit plan-template.md. Add the section.',
+    help: 'A plan.md is missing a mandatory section (Summary, Technical Context, or Project Structure) per spec-kit plan-template.md. Add the section.' + labelHelp(['summary', 'technical-context', 'project-structure']),
     suppress: null,
   },
   SPK005: {
     validator: 'specKit',
     title: 'tasks.md quality issue',
-    help: 'A tasks.md lacks a phased breakdown ("Phase 1:", "Phase 2:", …) or task IDs (T001, T002, …) per spec-kit tasks-template.md.',
+    help: 'A tasks.md lacks a phased breakdown ("Phase 1:", "Phase 2:", …) or task IDs (T001, T002, …) per spec-kit tasks-template.md. A translated phase word counts (`Fase 1`).' + labelHelp(['phase']),
     suppress: null,
   },
   SPK006: {
@@ -561,7 +641,7 @@ export const CODES = {
     validator: 'specKit',
     title: 'Completed task names a file the feature never changed',
     suppress: '<!-- docguard:ignore SPK010 — task invokes this file rather than changing it -->',
-    help: 'A tasks.md task marked [x] names a deliverable path that EXISTS but that no commit since this feature began — and no uncommitted change — ever touched. SPK008 asks whether the artifact exists; a task naming files that already existed passes that check whether or not the work happened, which is how a skill file listed in a completed documentation task shipped unmodified in this repository. The git fact is exact, so this is high-confidence, but it is an ESCALATION, not a verdict: a task may legitimately name a file as context, invoke it rather than change it, or the work may have landed under a different path. Read the task, then either do the work, correct the task text, or uncheck it. Suppress one task with `<!-- docguard:ignore SPK010 — reason -->` on its line; opt out entirely with `"specKit": { "untouchedClaimCheck": false }` in .docguard.json.',
+    help: 'A tasks.md task marked [x] names a deliverable path that EXISTS but that no commit since this feature began — and no uncommitted change — ever touched. A path git cannot observe (ignored and untracked, such as a local diagnostic receipt) is never reported: its absence from history proves nothing. SPK008 asks whether the artifact exists; a task naming files that already existed passes that check whether or not the work happened, which is how a skill file listed in a completed documentation task shipped unmodified in this repository. The git fact is exact, so this is high-confidence, but it is an ESCALATION, not a verdict: a task may legitimately name a file as context, invoke it rather than change it, or the work may have landed under a different path. Read the task, then either do the work, correct the task text, or uncheck it. Suppress one task with `<!-- docguard:ignore SPK010 — reason -->` on its line; opt out entirely with `"specKit": { "untouchedClaimCheck": false }` in .docguard.json.',
   },
   SPK011: {
     validator: 'specKit',
@@ -574,6 +654,64 @@ export const CODES = {
     title: 'Two feature directories share a spec number',
     help: 'Two or more top-level `specs/` feature directories use the same numeric prefix (for example `016-a` and `016-b`), usually because parallel agents each picked "the next number" from their own checkout. References to "spec 016" become ambiguous and tools that key on the number pick one arbitrarily. Renumber the later feature with `git mv` and update references. Projects that create specs in parallel can set Spec Kit\'s `feature_numbering` to `timestamp` in `.specify/init-options.json`.',
     suppress: null,
+  },
+  // docguard.aidlc-profile — AWS AI-DLC records after the workflow; advisory by default.
+  AID001: { validator: 'aidlc', title: 'AI-DLC traceability target no longer exists', help: 'An AI-DLC traceability.json row marked OK or Deferred names a workspace path that no longer exists: the code it was traced to at the gate was renamed or removed. Point the requirement at the code that implements it now, or reopen it. Withheld while an observation gap stands. Informational by default.', suppress: null, defaultLevel: 'info' },
+  AID002: { validator: 'aidlc', title: 'AI-DLC gap left in a completed stage', help: 'A traceability row is GAP or ORPHAN in a stage aidlc-state.md marks completed. AI-DLC\'s traceability sensor is advisory by default, so a gate can close with gaps. Build the requirement, record it Deferred/N/A with a reason, or fix the orphan. Informational by default.', suppress: null, defaultLevel: 'info' },
+  AID003: { validator: 'aidlc', title: 'AI-DLC unit deliverable removed after the unit', help: 'A path a unit\'s source-manifest.json claims existed when the manifest was committed and no longer exists. Paths the unit itself deleted are not reported. Confirm the move or removal was intended and update the record. Withheld while an observation gap stands. Informational by default.', suppress: null, defaultLevel: 'info' },
+  AID004: { validator: 'aidlc', title: 'AI-DLC record unreadable', help: 'A traceability.json or source-manifest.json is not valid JSON in AI-DLC\'s shape, or names a path that escapes the project. Restore the file or regenerate the stage output. Informational by default.', suppress: null, defaultLevel: 'info' },
+  // docguard.memory-governance — agent memory that names what is gone; advisory by default.
+  MEM001: { validator: 'aidlc', title: 'Learned rule names something gone', help: 'A rule in an AI-DLC memory layer (memory/org.md, team.md, project.md or phases/*.md) names, in backticks, a path that no longer exists or an environment variable no code or env example uses. The rule keeps steering every later stage. Update or retire it through AI-DLC; DocGuard never edits memory layers. Withheld while an observation gap stands. Informational by default.', suppress: null, defaultLevel: 'info' },
+  MEM002: { validator: 'aidlc', title: 'CodeKB names a path that is gone', help: 'A file in an AI-DLC CodeKB (codekb/<repo>/*.md) names, in backticks, a path that no longer exists, so agents load a stale map of the code. Rerun AI-DLC reverse engineering for that repository. Informational by default.', suppress: null, defaultLevel: 'info' },
+  // docguard.decision-records — advisory by default (docguard.enforcement-ladder).
+  DEC001: { validator: 'decisionRecords', title: 'ADR status missing or unknown', help: 'An ADR has no status line, or one that is not proposed, accepted, rejected, deprecated or superseded (Approved, Draft, Proposal, Obsolete and Replaced are read as synonyms). Without a known status nobody can tell whether the decision is in force. Informational by default.' + labelHelp(['proposed', 'accepted', 'rejected', 'deprecated', 'superseded']), suppress: null, defaultLevel: 'info' },
+  DEC002: { validator: 'decisionRecords', title: 'Decision link names no record', help: 'A Supersedes / Superseded-by link, or an index row, names an ADR number that no decision record defines. Fix the number or write the record. Withheld while an observation gap stands (spec 081). Informational by default.', suppress: null, defaultLevel: 'info' },
+  DEC003: { validator: 'decisionRecords', title: 'One-way supersession', help: 'One ADR says it supersedes (or is superseded by) another, and the other does not say the reverse, so a reader of the older record follows a decision that is no longer in force. Make both records name each other and set the older one to superseded. Informational by default.', suppress: null, defaultLevel: 'info' },
+  DEC004: { validator: 'decisionRecords', title: 'Superseded status and successor disagree', help: 'An ADR is superseded but names no successor, or names a successor while its status is still something else. Add the link or correct the status. Informational by default.', suppress: null, defaultLevel: 'info' },
+  DEC005: { validator: 'decisionRecords', title: 'ADR index disagrees with the record', help: 'The ADR index table gives a status that differs from the record\'s own status line. Make the row match the record. Informational by default.', suppress: null, defaultLevel: 'info' },
+  DEC006: { validator: 'decisionRecords', title: 'Question with no answer', help: 'A Spec Kit clarification (`- Q: … → A:`) or an AI-DLC `[Answer]:` tag has no answer, so whatever was written after it rests on a guess. Answer it and revisit those artifacts, or remove the question. Informational by default.', suppress: null, defaultLevel: 'info' },
+  // docguard.upstream-coverage — the spec → plan → tasks chain. Advisory by
+  // default (docguard.enforcement-ladder): promote with findingSeverity.
+  SPK013: {
+    validator: 'specKit',
+    title: 'Requirement no task or plan cites',
+    help: 'spec.md defines this FR/SC ID, and tasks.md cites requirement IDs, but neither tasks.md nor plan.md names this one, so nothing plans its implementation on purpose. Add a task (or a plan decision) that names it, or remove the requirement. A task list that cites no IDs at all is not checked. Informational by default; `docguard policy` shows when it is quiet enough to promote with `findingSeverity`.',
+    suppress: null,
+    defaultLevel: 'info',
+  },
+  SPK014: {
+    validator: 'specKit',
+    title: 'Task or plan cites a requirement the spec does not define',
+    help: 'tasks.md or plan.md cites an unqualified FR/SC ID that spec.md does not define: the spec was renumbered or trimmed, or the ID belongs to another spec. Point it at the requirement it means, or qualify it (`spec 013 FR-020`, `docguard.other-spec#FR-020`). IDs inside inline code, fences and HTML comments are ignored. Informational by default.',
+    suppress: null,
+    defaultLevel: 'info',
+  },
+  SPK017: {
+    validator: 'specKit',
+    title: 'Spec roots key invalid or unmatched',
+    help: '`specKit.specRoots` lists the folders that hold spec feature folders, as patterns relative to the project root where `*` stands for one folder name (specs/112-spec-roots). An invalid value (not a non-empty list, an absolute path, `..`, `**`, or a partial wildcard) or an invalid `specKit.newSpecRoot` falls back to the default roots (`specs`, `.specify/specs`) for every consumer until it is fixed, and `generate --spec` refuses to write. A pattern that matches more than 200 folders is also SPK017: only the first 200 in sorted order are read. It never gates.',
+    suppress: null,
+  },
+  SPK018: {
+    validator: 'specKit',
+    title: 'Spec roots pattern matches no folder',
+    help: 'A valid `specKit.specRoots` pattern matches no folder, so no spec is read from it. This is usually a typo; paths are relative to the project root and `*` stands for one folder name (specs/112-spec-roots). Informational by default.',
+    suppress: null,
+    defaultLevel: 'info',
+  },
+  SPK015: {
+    validator: 'specKit',
+    title: 'Spec Kit artifact names no upstream',
+    help: 'plan.md names neither spec.md nor any requirement ID it defines, or tasks.md names neither plan.md, spec.md nor any such ID, so nothing shows it was made from them. Link the upstream artifact or cite the requirements it addresses. Informational by default.',
+    suppress: null,
+    defaultLevel: 'info',
+  },
+  SPK016: {
+    validator: 'specKit',
+    title: 'User story with no labeled task',
+    help: 'tasks.md labels tasks with [USn], and no task carries this story\'s label, so the story is unplanned. Plan and label its tasks, or drop the story. A task list without [USn] labels is not checked. Informational by default.',
+    suppress: null,
+    defaultLevel: 'info',
   },
   SPK009: {
     validator: 'specKit',
@@ -608,7 +746,7 @@ export const CODES = {
   SPR001: {
     validator: 'specRegistry',
     title: 'Spec registry missing or stale',
-    help: 'The committed `.docguard-specs.json` does not match the deterministic projection of current specs, tasks, tests, and archive tombstones. Run `docguard specs --write`, review the diff, and commit it with the behavior change.',
+    help: 'The committed `.docguard/specs.json` (or `.docguard-specs.json`) does not match the deterministic projection of current specs, tasks, tests, and archive tombstones. Run `docguard specs --write`, review the diff, and commit it with the behavior change.',
     suppress: null,
   },
   SPR002: {
@@ -632,7 +770,7 @@ export const CODES = {
   DLK001: {
     validator: 'docDependency',
     title: 'Code a reviewed doc section describes has changed',
-    help: 'A `docguard:section` declares `covers="path#symbol, …"`, and `.docguard-doc-lock.json` records what that code looked like when the section was last reviewed. The fingerprint of a covered dependency no longer matches: the symbol\'s normalized AST changed (formatting, comments and line moves do not count), or the file\'s bytes changed where no parser applies. Read the change (the finding carries the `git diff` command), update the prose if it no longer holds, then record the review with `docguard review --accept <doc>#<section> --reason "<what you checked>"`. This is a review signal: DocGuard knows the code changed, not whether the prose is now wrong.',
+    help: 'A `docguard:section` declares `covers="path#symbol, …"`, and `.docguard/doc-lock.json` (or `.docguard-doc-lock.json`) records what that code looked like when the section was last reviewed. The fingerprint of a covered dependency no longer matches: the symbol\'s normalized AST changed (formatting, comments and line moves do not count), or the file\'s bytes changed where no parser applies. Read the change (the finding carries the `git diff` command), update the prose if it no longer holds, then record the review with `docguard review --accept <doc>#<section> --reason "<what you checked>"`. This is a review signal: DocGuard knows the code changed, not whether the prose is now wrong.',
     suppress: null,
   },
   DLK002: {
@@ -644,7 +782,7 @@ export const CODES = {
   DLK003: {
     validator: 'docDependency',
     title: 'Covered section has no accepted review',
-    help: 'A section declares `covers=` but `.docguard-doc-lock.json` has no entry for it, or its declared dependencies changed since the last review. Read the section against the code and run `docguard review --accept <doc>#<section> --reason "<what you checked>"`. Only this command writes the lock; sync, fix and agents never do.',
+    help: 'A section declares `covers=` but `.docguard/doc-lock.json` (or `.docguard-doc-lock.json`) has no entry for it, or its declared dependencies changed since the last review. Read the section against the code and run `docguard review --accept <doc>#<section> --reason "<what you checked>"`. Only this command writes the lock; sync, fix and agents never do.',
     suppress: null,
   },
   DLK004: {
@@ -656,13 +794,13 @@ export const CODES = {
   DLK005: {
     validator: 'docDependency',
     title: 'Doc lock file is unreadable',
-    help: '`.docguard-doc-lock.json` does not parse or does not match its schema (schemas/docguard-doc-lock.schema.json). Nothing in it can be trusted, so no section is reported current. Restore it from git, or delete it and accept each covered section again.',
+    help: '`.docguard/doc-lock.json` (or `.docguard-doc-lock.json`) does not parse or does not match its schema (schemas/docguard-doc-lock.schema.json). Nothing in it can be trusted, so no section is reported current. Restore it from git, or delete it and accept each covered section again.',
     suppress: null,
   },
   ANC001: {
     validator: 'requirementAnchors',
     title: 'Code a reviewed requirement link anchors has changed',
-    help: 'A tag such as `@implements acme.billing#FR-003` anchors a requirement to the code below it, and `.docguard-anchor-lock.jsonl` records that code\'s fingerprint from the last review. The fingerprint no longer matches: the normalized code changed (formatting, comments and line moves do not count). Read the change (the finding carries the command), confirm the code still meets the requirement, then record the review with `docguard anchors accept --link <key> --reason "<what you checked>"`. A warning by default; an error under `anchors.failOn: reviewed-exact` for reviewed, exact-tier, symbol-scope links.',
+    help: 'A tag such as `@implements acme.billing#FR-003` anchors a requirement to the code below it, and `.docguard/anchor-lock.jsonl` (or `.docguard-anchor-lock.jsonl`) records that code\'s fingerprint from the last review. The fingerprint no longer matches: the normalized code changed (formatting, comments and line moves do not count). Read the change (the finding carries the command), confirm the code still meets the requirement, then record the review with `docguard anchors accept --link <key> --reason "<what you checked>"`. A warning by default; an error under `anchors.failOn: reviewed-exact` for reviewed, exact-tier, symbol-scope links.',
     suppress: null,
   },
   ANC002: {
@@ -686,7 +824,7 @@ export const CODES = {
   ANC005: {
     validator: 'requirementAnchors',
     title: 'Anchor lock file is unreadable',
-    help: '`.docguard-anchor-lock.jsonl` does not parse, has an unsupported header, or has a line that does not match schemas/docguard-anchor-lock.schema.json. Nothing in it can be trusted, so no link is reported current. Restore it from git, or delete it and baseline again with `docguard anchors accept --baseline --bulk --reason "…"`.',
+    help: '`.docguard/anchor-lock.jsonl` (or `.docguard-anchor-lock.jsonl`) does not parse, has an unsupported header, or has a line that does not match schemas/docguard-anchor-lock.schema.json. Nothing in it can be trusted, so no link is reported current. Restore it from git, or delete it and baseline again with `docguard anchors accept --baseline --bulk --reason "…"`.',
     suppress: null,
   },
   ANC006: {
@@ -709,20 +847,26 @@ export const CODES = {
   },
   ANC009: {
     validator: 'requirementAnchors',
-    title: 'Anchor lock has conflicting entries for one link',
-    help: 'Two lines of `.docguard-anchor-lock.jsonl` record the same link with different content, usually after a union merge of two branches that both reviewed it. The link is treated as suspect until someone reviews it: `docguard anchors accept --link <key> --reason "…"` rewrites one entry.',
+    title: 'Anchor lock has conflicting entries for one link (no longer reported)',
+    help: 'No longer reported (spec 102, `docguard.anchor-lock-merge`); the code stays registered so configuration and pragmas that name it keep loading. Two lines of `.docguard/anchor-lock.jsonl` (or `.docguard-anchor-lock.jsonl`) for one link, usually from a union merge of two branches that both reviewed it, used to be refused. DocGuard now reads the line whose recorded fingerprints match the code and the requirement as they are now, and the link needs review (ANC001 or ANC002, with its `docguard anchors accept` command) only when none does. Every write leaves one line per link; `docguard anchors merge --write` does the same without accepting anything, and also resolves git conflict markers.',
     suppress: null,
   },
   ANC010: {
     validator: 'requirementAnchors',
     title: 'Requirement anchors were read at a lower tier',
-    help: 'Some links could not be compared or placed at their exact tier: a parser is unavailable (Babel, python3), a file does not parse, a different interpreter version recorded the lock, or the anchor cache under `.docguard/` is tracked by git and was ignored. Those links fall back to the pattern or file tier, which is less precise. Install the parser or fix the file; untrack `.docguard/` with `git rm --cached -r .docguard`.',
+    help: 'Some links could not be compared or placed at their exact tier: a parser is unavailable (Babel, python3), a file does not parse, a different interpreter version recorded the lock, or git tracks a file under `.docguard/` that is not a DocGuard state file or `.docguard/.gitignore`, so the anchor cache was ignored. Those links fall back to the pattern or file tier, which is less precise. Install the parser or fix the file. For a tracked cache or other local file, run `git rm --cached` on that file; the state files that `docguard upgrade --consolidate-state` moves into `.docguard/` stay committed.',
     suppress: null,
   },
   ANC011: {
     validator: 'requirementAnchors',
     title: 'Requirement anchor covers only volatile lines',
     help: 'Every line of the code this tag anchors carries a `docguard:volatile` marker, so its fingerprint is a placeholder and the link can never turn suspect. A marker is for a release-managed value inside code that implements the requirement, not for the code itself. Anchor the tag to that code, or remove the marker. Reported by `docguard anchors` only, never by guard.',
+    suppress: null,
+  },
+  ANC012: {
+    validator: 'requirementAnchors',
+    title: 'Requirement tags in a language anchors does not read',
+    help: 'A tracked code file carries an `@implements` or `@req` tag, but its language has no lexer in the anchor scanner, so the tag is not linked or checked (specs/117-field-report-740-741). Before this finding, such a file was skipped with no word. Move the tag to a file in a language the scanner reads, or ask for the language in an issue.',
     suppress: null,
   },
   OWN001: {
@@ -767,6 +911,12 @@ export const CODES = {
     help: 'The `ownership` block in `.docguard.json` is malformed (for example `entries` is not a list, or a path uses `..` or an absolute prefix), or `.devin/wiki.json` is not valid JSON. Nothing in it can be trusted, so no path counts as owned. Fix it.',
     suppress: null,
   },
+  OWN008: {
+    validator: 'docOwnership',
+    title: 'Ownership entry has a placeholder purpose',
+    help: 'An `ownership.entries[]` entry carries a `purpose` that is blank or a `<placeholder>` such as `<purpose>`, usually a drafted block applied unedited. The entry names a doc section and says nothing about what it is responsible for, so it looks like coverage and documents none. Write one sentence for the entry, or remove the `purpose` (the field is optional). An entry with no `purpose` is not reported.',
+    suppress: null,
+  },
   PSR001: {
     validator: 'pathScopedRules',
     title: 'Path-scoped rule matches no tracked file',
@@ -791,10 +941,70 @@ export const CODES = {
     help: 'The frontmatter of a path-scoped instruction file does not parse, a scope field has the wrong type (`alwaysApply: "yes"`), an unquoted value starts with `*` (YAML reads `globs: **/*` as an alias, not text: quote it), or a `.md` file sits in `.cursor/rules` where Cursor loads only `.mdc`. A scope key the harness does not read (`globs:` in a Claude Code rule) is ignored by it. Claude Code loads a rule whose frontmatter does not parse for every file. A pattern that is valid for the harness but uses syntax DocGuard does not evaluate (`[...]` classes, `!` negation, nested braces) is not a finding: the check reports partial coverage and names the rule.',
     suppress: null,
   },
+  PSR005: {
+    validator: 'pathScopedRules',
+    title: 'Installed instruction copy differs from what its installer recorded',
+    help: 'A skill or instruction file that a Spec Kit integration installed (it is listed, with its sha256, in `.specify/integrations/<integration>.manifest.json`) no longer matches any recorded hash. The file is owned upstream: the next `specify integration install` overwrites a local edit, and DocGuard does not review it for staleness. Reinstall the integration to restore the copy, or move the change into a file the project owns. A manifest that does not parse vendors nothing and is reported as partial coverage. DocGuard-installed copies are compared with the running package by `docguard upgrade` instead (spec 094). When the only difference is CRLF line endings (a Windows checkout with `core.autocrlf`), the message says so: mark the file `text eol=lf` in `.gitattributes`.',
+    suppress: null,
+  },
+  PSR006: {
+    validator: 'pathScopedRules',
+    title: 'Instruction-file copy shares the real file\'s name',
+    help: 'A file named like one of this project\'s instruction files (`AGENTS.md`, `AGENTS.override.md`, `CLAUDE.md`, `GEMINI.md`, `.github/copilot-instructions.md` or a `requiredFiles.agentFile`) is a copy for another project, and a file that governs this project has the same name. An agent searching the repository for that name may read whichever it finds first, and Codex and Claude Code load a nested `AGENTS.md` or `CLAUDE.md` when they work in its folder. A copy sits below a template directory (`templates`, `template`, `_templates`, `__templates__`, `scaffold(s)`, `boilerplate(s)`, `starter-kit(s)`, `skeleton(s)`, in any case; high confidence) or below a test, fixture or example directory (low confidence: a fixture project may need the name). The folder that holds the file does not count, so `templates/AGENTS.md` and `packages/templates/AGENTS.md` govern their folders, and monorepo package files such as `packages/api/AGENTS.md` are never reported; nor are files under a dot-directory segment (`.cursor/rules/templates/`). Rename the copy (`AGENTS.md.template`) and have the scaffolder or test drop the suffix when it writes the file out, or list a fixture in `.docguardignore` with a reason. If the file does govern its folder, list it in `fileKinds.own`. Template copies are also left out of the agent-instruction role, so Freshness never reviews them and the instruction-chain budget (STR004) does not count them (specs 099 and 100); `guard --format json` lists every file left out under `files.kinds.excluded`.',
+    suppress: null,
+  },
+  PSR007: {
+    validator: 'pathScopedRules',
+    title: 'Mirrored skill or command copies differ',
+    help: 'The same skill or command exists at the same relative path under two agent roots (`.agent/`, `.agents/`, `.claude/`, `.codex/`, `.gemini/`, `.github/` or an installed extension folder `.specify/extensions/<ext>/`), for example `.claude/skills/x/SKILL.md` and `.agents/skills/x/SKILL.md`, and the two files differ. Each harness loads only its own copy, so the harnesses are running different procedures under one name. The message names both paths, how many lines differ and which was committed more recently (or says it cannot tell, as in a shallow clone). A copy that DocGuard installed is refreshed by `docguard upgrade --apply --schema-only` only in the one folder DocGuard writes for the project (the skills folder of the detected agent); the message says which copy that is, and for any other folder says no DocGuard command writes it (copy the newer file over it, or delete it). Copies that differ by design are not reported: two Spec Kit installs for different harnesses (each is checked against its own install manifest by PSR005) and renderings of one generated file that differ only in the harness the generator header names. Files that merely share a name in different folders are different documents, never mirrors. Make one copy the source and refresh or delete the others, or list a copy that is meant to differ in `.docguardignore`. `guard --format json` carries `mirrors` on the finding and `files.mirrors` for the whole project.',
+    suppress: null,
+  },
+  PSR008: {
+    validator: 'pathScopedRules',
+    title: 'Root instruction files nearly match but disagree',
+    help: 'Two of the root instruction files `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and `.github/copilot-instructions.md` (or the same set inside one nested folder) share at least 80% of their non-blank lines and are not identical, so they are hand-written copies that drifted: one can say `npm` where the other says `yarn`, and each agent follows only the file its harness loads. A pointer file (a body of at most 6 lines that imports the other file) and a file written by `docguard agents --sync` are not compared here (`docguard agents --check` compares those). Two files that are simply different documents share few lines and are never reported. Keep one file as the source and make the other import it (`@AGENTS.md`) or generate it with `docguard agents --sync`.',
+    suppress: null,
+  },
   SPR008: {
     validator: 'specRegistry',
     title: 'Recorded review revision is not on this history',
-    help: 'A spec\'s `lastReviewedRevision` or an outcome revision does not resolve, or is not an ancestor of HEAD. This happens when `specs complete` ran on a PR branch that was then squash-merged: the reviewed commit never reached the default branch, so the next maintenance completion cannot reconcile from it. Run `docguard specs reanchor --id <spec-id> --write` to move the anchor to the commit on this history whose evidence files are byte-identical; if the old revision no longer exists anywhere, pass `--to <revision> --reason <text>` to attest it. To avoid it, run completions on a branch at the default branch\'s tip and commit them once. In a shallow clone ancestry cannot be known, so the check reports partial coverage instead.',
+    help: 'A spec\'s `lastReviewedRevision` or an outcome revision does not resolve, or is not an ancestor of HEAD, and it is not anchored by its content either. A squash merge or a rebase discards the commit `specs complete` reviewed; a record written by a current DocGuard also carries the git blob of every evidence file (the `Blobs:` segment of its outcome line in the spec), and stays valid when the commit that landed it has those blobs. So this fires for a record written before blobs were recorded, or when the evidence changed between review and landing (the message names the files that differ). Run `docguard specs reanchor --id <spec-id> --write` to move the anchor to the commit on this history whose evidence files are byte-identical; if the old revision no longer exists anywhere, pass `--to <revision> --reason <text>` to attest it. For changed evidence, review it and complete again. In a shallow clone ancestry cannot be known, so the check reports partial coverage instead.',
+    suppress: null,
+  },
+  SPR010: {
+    validator: 'specRegistry',
+    title: 'Verified spec with no recorded outcome',
+    help: 'A current spec\'s delivery is `verified` or `released`, but its registry entry records no reconciliation outcome. `specs approve` cannot set those states and `specs complete` always records an outcome with them, so the state was set by hand (or the spec predates outcomes): no review is on record, and a verified living spec is excluded from the lifecycle review signal DLC002. Record the review with `docguard specs complete --id <spec-id> --since <ref> --reason <text> --write`, which also says which evidence files were reviewed. This is an escalation: DocGuard knows no review was recorded, not that none happened.',
+    suppress: null,
+  },
+  SPR011: {
+    validator: 'specRegistry',
+    title: 'Closed spec whose evidence changed after its review',
+    help: 'A current spec is `verified` or `released`, and an implementation or test file its latest completion recorded (the `Blobs:` segment of its outcome line in the spec) is different at HEAD, or is gone. The record no longer describes the code. SPR008 cannot see this on a pull request\'s merge ref, because the commit that landed the record is the main branch\'s squash commit, whose files match the record; only a developer who merged main into the branch saw it. The spec\'s canonical documents are not compared byte for byte (Freshness and requirement anchors cover them), nor is a hub file that four or more closed specs list as evidence (the per-link anchor lock keeps watching it; guard JSON lists the hubs under `files.completionHubs`), and a record written before blobs existed is not judged. `specs complete` takes an uncommitted edit of the spec\'s evidence files and records their working-tree blobs, so the edit and the completion land in one commit and a gate on every commit never sees this warning. Review the change against the spec\'s requirements, then run `docguard specs complete --stale --reason <text> --write`: it closes every spec that drifted, in one transaction, keeping each spec\'s canonical documents and persistence, and writes nothing, listing each blocker, if one spec cannot be closed. It is a warning, so a strict gate fails on it; it cannot be suppressed inline. This is an escalation: DocGuard knows the files changed, not whether the spec is still met.',
+    suppress: null,
+  },
+  SPR012: {
+    validator: 'specRegistry',
+    title: 'Spec text says done, the registry says draft or planned',
+    help: 'A spec says its work is done (its `**Status**:` line reads Complete, Completed, Delivered, Done or Implemented, or every task in its task list is checked) while `.docguard/specs.json` (or `.docguard-specs.json`) still records approval `draft` or delivery `planned`. The two disagree, so the lifecycle the project reports is wrong. Record what is true with `docguard specs approve --id <id> --delivery implemented --write`, then `docguard specs complete`; if the spec is not done, correct its status line or tasks. `docguard specs approve --all --plan` lists every spec in this state (specs/110-lifecycle-visibility).',
+    suppress: null,
+  },
+  SPR013: {
+    validator: 'specRegistry',
+    title: 'Recorded approver not accepted by the policy',
+    help: 'A spec\'s approval, or its latest completion, is recorded as a kind of approver (person or agent) that `specs.approvers` in `.docguard.json` does not accept for that step; or `specs.approvers` itself is invalid. A record without `approvedBy` reads as a person. This happens when the registry is edited by hand, or when the policy is narrowed after agents approved under a wider one. Have an accepted approver record the step again, or confirm the earlier record still stands. It never gates (specs/111-agent-approvals).',
+    suppress: null,
+  },
+  SPR015: {
+    validator: 'specRegistry',
+    title: 'Required reference rule unusable',
+    help: 'An entry of `specFirst.references` cannot be used: its kind, exemption label or `existsCommand` is malformed, or its pattern is refused as unsafe (over 200 characters, not compilable, a back-reference, or a quantifier inside a quantified group, the shape behind catastrophic backtracking). A refused pattern is never run, and `docguard specs require` is inconclusive (exit 2) until the entry is fixed (specs/114-required-references). It never gates guard.',
+    suppress: null,
+  },
+  SPR014: {
+    validator: 'specRegistry',
+    title: 'Spec ID rule invalid',
+    help: '`specRegistry.idFrom` must be "declared" (the default: every spec declares its own `**Spec ID**`) or "path" (a spec without one gets an ID from its folder), and `specRegistry.idPrefix` must be up to 64 lowercase letters, digits, dots, underscores or hyphens (specs/113-spec-ids-from-path). Until it is fixed, only declared IDs count. It never gates.',
     suppress: null,
   },
   SPR009: {
@@ -935,12 +1145,54 @@ export const CODES = {
     help: 'Over 30% of sentences are conditional (if/unless/when…). Split conditionals into separate, unconditional requirements.',
     suppress: null,
   },
+  // docguard.glossary-and-plain-writing (spec 105): per-sentence limits from ASD STE100.
+  DQ009: {
+    validator: 'docQuality',
+    title: 'Sentence over the word limit',
+    help: 'One or more sentences of the document are longer than the limit: 25 words in descriptive text and 20 words in a numbered step (ASD STE100; `docQuality.sentenceLimit` and `docQuality.stepSentenceLimit` change them). DQ006 checks only the average, so one long sentence can hide behind short ones; DQ009 reports each one by line, in one finding per document that names the first five and gives the count. Split each sentence into two, one statement each. A word is a run of characters between spaces that has a letter or a digit; inline code is one word. It runs for every language that separates words with spaces. Informational by default: it does not change the exit code; `findingSeverity.DQ009` makes it a warning. Suppress one sentence with `<!-- docguard:ignore DQ009 — reason -->` on its first line, set one document\'s limit with `<!-- docguard:quality sentence-limit 30 — reason -->`, or turn it off for that document with `sentence-limit off`.',
+    suppress: '<!-- docguard:quality sentence-limit off — your reason -->',
+    defaultLevel: 'info',
+  },
+  DQ010: {
+    validator: 'docQuality',
+    title: 'Numbered step does not start with a verb',
+    help: 'A step of a numbered list (two or more items) starts with an article, a pronoun, a modal or auxiliary verb, or a word ending in "-ing", so it does not tell the reader what to do (ASD STE100 writes each step as an instruction: "Run", "Open", "Set"). Rewrite the step to start with the verb. A step that starts with inline code or a link is not judged. English documents only; other languages are listed as `language-not-supported`. The word list is a heuristic whose precision is not measured, so the finding is informational by default. Suppress one step with `<!-- docguard:ignore DQ010 — reason -->` on its line, or a document with `<!-- docguard:quality step-verbs off — reason -->`.',
+    suppress: '<!-- docguard:quality step-verbs off — your reason -->',
+    defaultLevel: 'info',
+  },
+
+  // docguard.glossary-and-plain-writing (spec 105): one term for one concept, from the project's own glossary.
+  GLS001: {
+    validator: 'glossary',
+    title: 'Document uses a term the glossary says to avoid',
+    help: 'The project glossary (`docs/GLOSSARY.md`, or the file `docs.glossary` names) lists this word in the Avoid column of a row, and a document uses it in prose. One finding per document and term gives the count and the first five lines. Replace the word with the Use term of that row. Code, inline code, links, file paths, quoted text, blockquotes, HTML comments and the headings DocGuard requires are not checked, and neither are CHANGELOG.md, DRIFT-LOG.md, decision records, specs/ and agent-instruction files. When the word means something else on one line, add `<!-- docguard:ignore GLS001 — reason -->` to that line; for a whole document, `<!-- docguard:glossary allow <term> — reason -->`, or `<!-- docguard:glossary off — reason -->` to skip the document.',
+    suppress: '<!-- docguard:ignore GLS001 — the word means something else here -->',
+  },
+  GLS002: {
+    validator: 'glossary',
+    title: 'Glossary row is malformed',
+    help: 'A row of the glossary table cannot be read as one term to use and the terms to avoid: the Use cell is empty while the Avoid cell is not, the same Use term has two rows, one Avoid term is listed twice, or the table has more than 500 rows (the rest are not read). Fix the row at the reported line. A term is one word or phrase; separate several Avoid terms with commas.',
+    suppress: null,
+  },
+  GLS003: {
+    validator: 'glossary',
+    title: 'Glossary rows contradict each other',
+    help: 'A term is the Use term of one row and an Avoid term of another, or one Avoid term is listed under two different Use terms. DocGuard cannot tell which word the project chose, so it does not check documents for that term until the rows agree. Keep one row per concept.',
+    suppress: null,
+  },
+  GLS004: {
+    validator: 'glossary',
+    title: 'No glossary DocGuard can read',
+    help: 'The project has no glossary, or its glossary file has no table with a Use column and an Avoid column, so DocGuard cannot check that each concept has one name. Run `docguard init --with glossary` to write `docs/GLOSSARY.md` with the table header and proposals taken from your documents, then `docguard fix --doc glossary` for an agent prompt that fills it. Point `docs.glossary` in .docguard.json at another file. Informational by default: a missing glossary is not a defect in the documents.',
+    suppress: '<!-- docguard:validator glossary n/a — reason -->',
+    defaultLevel: 'info',
+  },
 
   // ── v0.31.0 change-driven + IR detectors (all confidence:'low' / soft) ──
   DSP001: {
     validator: 'diff-suspicion',
     title: 'Doc describes code that just changed',
-    help: 'A canonical doc (or agent-instruction file) references a code file AND shares wording with symbols removed/changed in that file since the compared revision. Deterministic diff-overlap rule (arXiv 2010.01625, F1 74.7). Low-confidence by design — re-read the doc against the current code; suppress the pairing if it is a false positive.',
+    help: 'A canonical doc (or agent-instruction file) references a code file AND, in the section that names the file, shares wording with symbols removed/changed in that file since the compared revision. Other sections and other rows of an inventory table do not count, and neither do the words of a removed JavaScript, TypeScript or Python comment. The compared range is `HEAD~1..HEAD`. With `--changed-only` it is `--since`, or, when tracked files differ from HEAD, HEAD to the working tree (`HEAD..working tree`), so a pre-commit hook reads the commit being made. Deterministic diff-overlap rule (arXiv 2010.01625, F1 74.7). Low-confidence by design — re-read the doc against the current code; suppress the pairing if it is a false positive.',
     suppress: null,
   },
   REF001: {
@@ -948,6 +1200,12 @@ export const CODES = {
     title: 'Doc references a code symbol that no longer exists',
     help: 'A code-element reference in the doc matched source when the doc was last updated, but matches ZERO source instances at HEAD (two-revision check, arXiv 2212.01479). Excludes the two documented false-positive modes (removed-but-config-relevant flags, and symbols whose literal string was deleted while logic remains). Verify and update the reference.',
     suppress: '<!-- docguard:ignore REF001 — still relevant, e.g. user-facing flag -->',
+  },
+  REF003: {
+    validator: 'reference-existence',
+    title: 'Doc names a C or C++ symbol that does not exist',
+    help: 'A canonical document names a symbol, as a call (`applyLimiter()`), a C++ qualified name (`Type::name`, whose member is checked whatever its shape when the project declares the type; a bare call must be a compound name) or a `k` constant, that no C or C++ file declares or uses, and that no other code file mentions. It runs only when the opt-in tree-sitter tier (anchors.treeSitter.artifacts) reads C or C++; parse trees ignore comments, so a name left only in a comment does not count. A C or C++ file that does not parse is read as plain words, and the check is partial; when an SDK macro (`AAX_CALLBACK`) is the cause, list it in anchors.treeSitter.ignoreMacros. An external name the code never touches (an SDK function, a build-system function) can be reported: correct the name, write the code, or suppress. specs/118-native-declarations, specs/123-native-trial-fixes, specs/124-ignore-macros.',
+    suppress: '<!-- docguard:ignore REF003 — external name, e.g. an SDK function -->',
   },
   REF002: {
     validator: 'reference-existence',
@@ -970,7 +1228,7 @@ export const CODES = {
   EVD001: {
     validator: 'evidence',
     title: 'Evidence manifest is invalid',
-    help: 'The strict `.docguard-evidence.json` contract is malformed, unsafe, duplicated, or combines an adapter with an incompatible predicate. Compare it with `templates/evidence-manifest.json`, repair the named field, and rerun `docguard verify --evidence`.',
+    help: 'The strict `.docguard/evidence.json` (or `.docguard-evidence.json`) contract is malformed, unsafe, duplicated, or combines an adapter with an incompatible predicate. Compare it with `templates/evidence-manifest.json`, repair the named field, and rerun `docguard verify --evidence`.',
     suppress: null,
   },
   EVD002: {
@@ -997,11 +1255,36 @@ export const CODES = {
     help: 'The adapter version, command, source type, report shape, or predicate is outside the implemented contract. Keep the finding visible and contribute a synthetic failing fixture plus a neighboring valid control before expanding support.',
     suppress: null,
   },
+  // docguard.enforcement-ladder#FR-002, FR-003 — required checks.
+  REQ001: {
+    validator: 'requiredChecks',
+    title: 'Required check disabled in config',
+    help: 'A validator named in `requiredChecks` is turned off with `"validators": { "<key>": false }`, so the configuration both requires and disables it. Enable it, or remove it from `requiredChecks`. If the check genuinely does not apply to this project, declare that in-repo with a reasoned `<!-- docguard:validator <key> n/a — reason -->` marker: a declared N/A satisfies a required check, a config switch does not.',
+    suppress: null,
+  },
+  REQ002: {
+    validator: 'requiredChecks',
+    title: 'Required check names no validator',
+    help: 'An entry in `requiredChecks` is not a validator key, so nothing is required by it. The message lists the valid keys; `docguard guard --format json` shows each validator\'s `key`. The other required checks still apply.',
+    suppress: null,
+  },
   // docguard.ignore-reasons#FR-005 — `.docguardignore` entry hygiene.
   IGN001: {
     validator: 'suppressions',
-    title: 'Ignore entry expired',
-    help: 'A `.docguardignore` entry carries `expires:YYYY-MM-DD` and that day has passed (UTC). It no longer excludes anything: DocGuard validates the paths it used to hide, so findings in them can appear in this run. If the reason still holds, set a new date; otherwise delete the line. `docguard ignore` lists every entry with its reason and expiry. Opt out of these checks with `"validators": { "suppressions": false }`.',
+    title: 'Suppression expired',
+    help: 'A suppression carries `expires:YYYY-MM-DD` and that day has passed (UTC): a `.docguardignore` entry, a `.docguard.json` object entry, a validator or section N/A marker, or (when a waiver policy is set) an inline pragma. It no longer suppresses anything: DocGuard validates the paths it used to hide, so findings in them can appear in this run. If the reason still holds, set a new date; otherwise delete the line. `docguard ignore` lists every entry with its reason and expiry. Opt out of these checks with `"validators": { "suppressions": false }`.',
+    suppress: null,
+  },
+  IGN004: {
+    validator: 'suppressions',
+    title: 'Suppression names no owner',
+    help: '`"suppressions": { "requireOwner": true }` is set and this suppression has no `owner:` token. The suppression still applies. End its reason with `owner:@handle`, `owner:team/name` or an email address so someone answers for the waiver (spec 084). Baseline fingerprints are exempt.',
+    suppress: null,
+  },
+  IGN005: {
+    validator: 'suppressions',
+    title: 'Suppression outlives the allowed window',
+    help: '`"suppressions": { "maxDays": N }` is set and this suppression expires more than N days from today (UTC), or never. The suppression still applies. Set `expires:YYYY-MM-DD` within the window and renew it then if the reason still holds (spec 084). Baseline fingerprints are exempt.',
     suppress: null,
   },
   IGN002: {
@@ -1016,6 +1299,31 @@ export const CODES = {
     help: 'This `.docguardignore` line has an `expires:` value that is not a calendar date written YYYY-MM-DD, or an expiry or reason with no pattern. DocGuard cannot tell when the entry should end, so it excludes nothing. Write the date as `expires:2026-12-31`, or remove the token.',
     suppress: null,
   },
+  // docguard.code-comment-integrity — AST-verified inline comment drift and pointers-only mode.
+  CMT001: {
+    validator: 'codeComments',
+    title: 'Doc-comment parameter mismatches function signature',
+    help: 'A JSDoc `@param` or Python docstring `:param:` / `Args:` entry names a parameter that does not exist on the attached function signature. Update or remove the stale parameter documentation so code and comment match.',
+    suppress: '// docguard:ignore CMT001 — reason',
+  },
+  CMT002: {
+    validator: 'codeComments',
+    title: 'Commented-out code block in source file',
+    help: 'A multi-line comment block parses cleanly as executable code statements. Dead commented-out code distracts both developers and AI coding agents; delete it and rely on git history.',
+    suppress: '// docguard:ignore CMT002 — reason',
+  },
+  CMT003: {
+    validator: 'codeComments',
+    title: 'Function changed substantially while leading comment stayed untouched',
+    help: 'The function signature or a large fraction of its body changed in the current diff while its multi-line leading prose comment was untouched. Review whether the comment still holds, update/delete it, or move behavioral prose to canonical docs and replace with an `@implements <spec>#<REQ>` pointer.',
+    suppress: '// docguard:ignore CMT003 — comment still accurate',
+  },
+  CMT004: {
+    validator: 'codeComments',
+    title: 'Narrative prose comment block in pointers-only mode',
+    help: '`codeComments.mode` is set to `"pointers-only"`. Move behavioral explanations out of source comments into `docs-canonical/` or `specs/` and leave a verifiable `@implements <spec>#<REQ>` or `@req <REQ>` pointer in code.',
+    suppress: '// docguard:ignore CMT004 — non-obvious invariant cannot be expressed in docs',
+  },
 };
 
 /**
@@ -1029,7 +1337,7 @@ export const BLOCKER_CODES = { __proto__: null,
   SPC001: {
     command: 'docguard specs complete | approve | reanchor',
     title: 'Spec, registry or working tree not ready',
-    help: 'The command cannot identify what it acts on, or the repository is not in a state it can record. Causes: `--id` is missing or names no spec in the registry; the committed `.docguard-specs.json` is missing or stale (run `docguard specs --write`, review and commit it); the spec is retired; completion found no Git HEAD, or tracked files changed since the recorded revision (commit them first; the lifecycle files completion itself writes are allowed).',
+    help: 'The command cannot identify what it acts on, or the repository is not in a state it can record. Causes: `--id` is missing or names no spec in the registry; the committed `.docguard/specs.json` (or `.docguard-specs.json`) is missing or stale (run `docguard specs --write`, review and commit it); the spec is retired; completion found no Git HEAD, or tracked files changed since the recorded revision (commit them first; the lifecycle files completion itself writes are allowed).',
   },
   SPC002: {
     command: 'docguard specs complete | approve',
@@ -1044,7 +1352,7 @@ export const BLOCKER_CODES = { __proto__: null,
   SPC004: {
     command: 'docguard specs complete',
     title: 'Requirement evidence missing',
-    help: 'Completion needs at least one source file annotated `@implements <specId>#<requirement>`, at least one test annotated `@req <specId>#<requirement>`, and implementation or test evidence for every requirement the spec declares. Add the annotations, then run `docguard specs --write`. Bare `FR-001` references do not count: the same local ID appears in many specs.',
+    help: 'Completion needs at least one source file annotated `@implements <specId>#<requirement>`, at least one test annotated `@req <specId>#<requirement>`, and implementation or test evidence for every requirement the spec declares. Add the annotations, then run `docguard specs --write`. Bare `FR-001` references do not count: the same local ID appears in many specs. A requirement with no code target (a documentation requirement, a one-time outcome such as an A/B run or a budget run) takes its evidence from a test that checks the result: `describes()` asserts that each named document carries the terms the requirement asks for, and `recorded()` asserts that the spec\'s Verification Notes answer each measured criterion; tag that test `@req <specId>#<requirement>`, as `tests/program-verification.test.mjs` does for specs 081 to 095.',
   },
   SPC005: {
     command: 'docguard specs complete',
@@ -1065,6 +1373,11 @@ export const BLOCKER_CODES = { __proto__: null,
     command: 'docguard specs reanchor',
     title: 'Re-anchor target not established',
     help: 'Re-anchoring moves a recorded revision that a squash merge discarded (SPR008). It blocks when no commit on HEAD\'s first-parent history carries the reviewed evidence unchanged, when the old revision no longer resolves, or when `--to` names no commit on HEAD\'s history. Pass `--to <revision>` (a SHA, branch, tag or HEAD; the full SHA is recorded) with `--reason` to attest the anchor, and `--from <revision>` when one spec has dangling revisions from different merges.',
+  },
+  SPC009: {
+    command: 'docguard specs approve|complete|reanchor',
+    title: 'Approver not accepted',
+    help: '`specs.approvers` in `.docguard.json` decides which kinds of approver (person, agent) may record each step: `approve`, and `complete` (which includes `complete --stale` and an attested `reanchor`). Absent, every step accepts a person only. The command blocks, and writes nothing, when the step does not accept the kind given with `--as`, when `--as agent` has no `--role`, when `--role` or `--model` is not one line of 1-100 characters, when `--evidence` is not a tracked file in the project, or when `specs.approvers` is invalid (specs/111-agent-approvals).',
   },
 };
 
@@ -1123,6 +1436,20 @@ function normalizeLocation(loc) {
 }
 
 /** A code's registered default enforcement level, or null (docguard.agent-instruction-budget#FR-004). */
+/**
+ * Codes that claim something is ABSENT: a pointer, symbol, test, link or
+ * source that does not exist. An absence claim is only provable on a complete
+ * view, so guard withholds these from a validator whose run recorded an
+ * observation gap (docguard.verdict-contract#FR-006) and counts them instead.
+ */
+export const ABSENCE_CLAIM_CODES = Object.freeze(new Set([
+  'PSR001', 'PSR002', 'REF001', 'REF003', 'TRC002', 'TRC003', 'TRC004', 'TRC005', 'AID001', 'AID003', 'DEC002', 'MEM001', 'MEM002', 'SPK008', 'SPK010', 'SPR008', 'XRF001', 'XRF002',
+  // The final fault-injection run (spec 081 SC-005): with ls-files failing, 25 ANC003
+  // and one SPR001 appeared on DocGuard's own repository. Each claims something is
+  // missing from a file list git could not give; SPR006 and SPR009 read the same list.
+  'ANC003', 'SPR001', 'SPR006', 'SPR009',
+]));
+
 export function codeDefaultLevel(code) {
   const level = typeof code === 'string' ? CODES[code.toUpperCase()]?.defaultLevel : undefined;
   return level === 'info' ? level : null;
@@ -1194,7 +1521,26 @@ export function mkFinding(f) {
     suggestion,
     reportable: f.reportable === true || confidence === 'low' || evidence.status === 'not-measured',
     redactedContext: f.redactedContext || null,
+    // Present only when a detector classifies where the evidence sits (Security
+    // SEC001-SEC004: 'product' | 'test-path', spec 097 FR-010). Findings without
+    // one are byte-identical to before. It never changes the level.
+    ...(f.context === 'product' || f.context === 'test-path' || f.context === 'demo' ? { context: f.context } : {}),
+    // docguard.recorded-document-reviews: only freshness findings carry these.
+    ...(typeof f.documentRole === 'string' ? { documentRole: f.documentRole } : {}),
+    ...(f.staleness && typeof f.staleness === 'object' ? { staleness: f.staleness } : {}),
+    ...(f.surface && typeof f.surface === 'object' ? { surface: f.surface } : {}),
   };
+}
+
+/**
+ * May this finding ever count toward failing a build under `strict`?
+ * False for a finding whose evidence sits in a test, fixture, example or mock
+ * path (`context: 'test-path'`): a literal there can be reported but can never
+ * be a gating finding (spec 097 FR-010).
+ * @param {{context?: string}} finding
+ */
+export function isGatingEligible(finding) {
+  return finding?.context !== 'test-path';
 }
 
 /**
@@ -1225,7 +1571,9 @@ export function resultFromFindings(findings, opts = {}) {
 }
 
 /** One inline pragma: `docguard:ignore[-secret] [CODES]`. Shared by `suppressesCode` and `parseInlinePragma`. */
-const PRAGMA_RE = /docguard:ignore(-secret)?\b[ \t]*([A-Za-z0-9_,*-]+)?/i;
+// Match an optional comma-separated list of codes (`SEC001`, `SEC*`, `all`),
+// NOT bare `-`/`--` separators or `owner:` / `expires:` waiver metadata tokens.
+const PRAGMA_RE = /docguard:ignore(-secret)?\b(?:[ \t]+(?!(?:owner|expires):)(?!-{1,2}(?:\s|$))([A-Za-z0-9_*,]+(?:[ \t]*,[ \t]*[A-Za-z0-9_*,]+)*))?/i;
 
 /**
  * Does an inline `docguard:ignore` pragma in `text` suppress finding `code`?
@@ -1246,6 +1594,13 @@ export function suppressesCode(text, code) {
   if (!text || !code) return false;
   const m = text.match(PRAGMA_RE);
   if (!m) return false;
+  // docguard.accountable-suppressions#FR-004: an expired pragma, or one whose
+  // owner/expiry metadata is unreadable, suppresses nothing.
+  const tail = text.slice(m.index + m[0].length);
+  if (/(?:owner|expires):/.test(tail)) {
+    const meta = splitWaiverMetadata(tail.replace(/\s*(?:-->|\*\/)\s*$/, ''));
+    if (meta.problem || isExpired(meta.expires)) return false;
+  }
   if (m[1]) return /^SEC/i.test(code);            // ignore-secret alias
   const arg = (m[2] || '').trim();
   if (!arg) return true;                           // bare ignore → any code
@@ -1283,11 +1638,14 @@ export function parseInlinePragma(text) {
     const tokens = (m[2] || '').split(',').map((s) => s.trim()).filter(Boolean);
     codes = tokens.length === 0 || tokens.some((t) => t.toLowerCase() === 'all') ? null : tokens;
   }
-  const reason = source.slice(m.index + m[0].length)
+  const raw = source.slice(m.index + m[0].length)
     .replace(/\s*(?:-->|\*\/)\s*$/, '')
     .replace(/^\s*(?:[—–:]|-{1,2})\s*/, '')
     .trim();
-  return { codes, reason: reason || null };
+  // docguard.accountable-suppressions#FR-001: trailing owner:/expires: tokens.
+  const meta = splitWaiverMetadata(raw || null);
+  // Keys appear only when written, so every 0.45.2 form returns the same shape.
+  return { codes, reason: meta.reason || null, ...(meta.owner ? { owner: meta.owner } : {}), ...(meta.expires ? { expires: meta.expires } : {}), ...(meta.problem ? { problem: meta.problem } : {}) };
 }
 
 /**
@@ -1300,8 +1658,8 @@ export function lineSuppresses(code, line, prevLine = '') {
 }
 
 /**
- * Flatten a one-line, colour-free rendering of a suggestion — used by JSON
- * consumers, diagnose, and the feedback body. Guard does its own coloured
+ * Flatten a one-line, color-free rendering of a suggestion — used by JSON
+ * consumers, diagnose, and the feedback body. Guard does its own colored
  * rendering and does not use this.
  */
 export function suggestionLine(s) {

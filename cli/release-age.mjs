@@ -1,17 +1,19 @@
 /**
- * How old the running DocGuard release is, from the CHANGELOG it ships with
- * (specs/038-update-awareness).
+ * How old the running DocGuard release is (specs/038-update-awareness).
  *
  * The deterministic core makes no network call (Constitution VIII), so
  * DocGuard cannot know whether a newer version exists. It can know its own
- * release date: release prep writes `## [X.Y.Z] - YYYY-MM-DD` for every
- * version, and CHANGELOG.md ships in every channel built from `npm pack`.
- * When the release is old, agent-facing text says so and names
- * `docguard upgrade`, which contacts npm only when someone runs it.
+ * release date. Release prep writes `## [X.Y.Z] - YYYY-MM-DD` for every
+ * version in CHANGELOG.md and the same date as `releaseDate` in package.json.
+ * Since 0.54.0 the npm package does not include CHANGELOG.md (`files` in
+ * package.json), so an installed copy reads `releaseDate`; a checkout or a
+ * build that keeps CHANGELOG.md reads the heading. When the release is old,
+ * agent-facing text says so and names `docguard upgrade`, which contacts npm
+ * only when someone runs it.
  *
- * Anything uncertain (no CHANGELOG, no heading for this exact version, a date
- * that does not parse, a clock before the release) produces no note: the
- * note never guesses.
+ * Anything uncertain (no CHANGELOG and no `releaseDate`, no heading for this
+ * exact version, a date that does not parse, a clock before the release)
+ * produces no note: the note never guesses.
  *
  * @implements docguard.update-awareness#FR-001
  * @implements docguard.update-awareness#FR-002
@@ -71,13 +73,21 @@ export function releaseAge({ now = Date.now(), env = process.env, pkgDir = PKG_D
   // A clone has a .git directory and a linked worktree a .git file: either
   // way this is DocGuard's own source, whose version is always "old".
   if (existsSync(join(pkgDir, '.git'))) return none('source-checkout');
-  let version;
-  try { version = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8')).version; } catch { return none('no-heading'); }
+  let pkg;
+  try { pkg = JSON.parse(readFileSync(join(pkgDir, 'package.json'), 'utf8')); } catch { return none('no-heading'); }
+  const version = pkg?.version;
   if (typeof version !== 'string' || !version) return none('no-heading');
-  let changelog;
-  try { changelog = readFileSync(join(pkgDir, 'CHANGELOG.md'), 'utf8'); } catch { return none('missing-changelog', { version }); }
-  const releasedOn = releaseDateFromChangelog(changelog, version);
-  if (releasedOn === null) return none('no-heading', { version });
+  let releasedOn = null;
+  let changelog = null;
+  try { changelog = readFileSync(join(pkgDir, 'CHANGELOG.md'), 'utf8'); } catch { /* not in the npm package since 0.54.0: use releaseDate */ }
+  if (changelog !== null) {
+    releasedOn = releaseDateFromChangelog(changelog, version);
+    if (releasedOn === null) return none('no-heading', { version });
+  } else if (typeof pkg.releaseDate === 'string' && pkg.releaseDate) {
+    releasedOn = pkg.releaseDate;
+  } else {
+    return none('missing-changelog', { version });
+  }
   const released = utcDay(releasedOn);
   if (released === null) return none('bad-date', { version });
   const nowMs = now instanceof Date ? now.getTime() : Number(now);

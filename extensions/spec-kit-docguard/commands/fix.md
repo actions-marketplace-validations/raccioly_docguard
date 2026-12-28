@@ -16,7 +16,7 @@ DocGuard splits drift into two kinds and is explicit about which is which.
 ## Running DocGuard
 
 Run `docguard` from PATH when it is installed. Otherwise run
-`npx --yes docguard-cli@0.45.1`, the release these instructions ship with, in its
+`npx --yes docguard-cli@0.55.0`, the release these instructions ship with, in its
 place. Every `docguard …` command below means one of the two.
 
 ## User Input
@@ -46,8 +46,9 @@ ownership.
 docguard diagnose --format json
 ```
 
-Each issue is tagged `fixKind: mechanical` (mostly handled by step 1) or
-`fixKind: agent`. Focus on the agent ones.
+Each issue is tagged `fixKind: mechanical` (mostly handled by step 1),
+`fixKind: agent` (prose an agent writes) or `fixKind: review` (a judgment a
+person makes; do not change code or docs to clear it). Focus on the agent ones.
 
 ### Step 3 — Use the deep doc prompt for content rewrites
 
@@ -60,6 +61,7 @@ docguard fix --doc api-reference
 docguard fix --doc security
 docguard fix --doc test-spec
 docguard fix --doc environment
+docguard fix --doc glossary
 ```
 
 Execute the research steps in each prompt: read actual code files, map modules,

@@ -13,6 +13,8 @@
  * @implements docguard.generated-docs-consistency#FR-004
  */
 
+import { APEX_TEST_NAME } from './shared-languages.mjs';
+
 /**
  * A markdown file is documentation, never the source that *implements* a
  * canonical doc — so it must not count as a doc→code match. Without this,
@@ -35,6 +37,8 @@ export const TEST_PATTERNS = [
   /_test\.go$/,
   // Java/Kotlin — JUnit/TestNG conventions
   /(?:Test|Tests|Spec|IT)\.(?:java|kt)$/,
+  // Salesforce Apex test classes (docguard.field-report-fixes#FR-005; the rule lives in shared-languages.mjs)
+  APEX_TEST_NAME,
   // Rust — tests live in tests/ or as #[cfg(test)] modules; pattern below covers integration tests
   /(^|\/)tests\/[^/]+\.rs$/,
   // Ruby/RSpec
@@ -49,6 +53,7 @@ export const TRACE_MAP = {
     sourcePatterns: [
       // Entry points: JS (index/main/app/server.[jt]sx?), Python (__main__.py, main.py, app.py, cli.py),
       // Go (main.go, cmd/), Rust (main.rs, lib.rs), Java (Application.java, Main.java)
+      // LANGUAGE EXEMPTION (tests/language-registry.test.mjs): entry-point file names per ecosystem convention.
       { label: 'Entry points', glob: /(?:^|\/)(?:index|main|app|server|cli|__main__|Application|Main)\.(?:[jt]sx?|mjs|cjs|py|go|rs|java|kt|rb)$|(?:^|\/)cmd\// },
       // Config files: JS (package.json/tsconfig/next.config/vite.config), Python (pyproject.toml/setup.py/setup.cfg),
       // Rust (Cargo.toml), Go (go.mod), Java/Kotlin (pom.xml/build.gradle), Ruby (Gemfile), PHP (composer.json)
@@ -64,6 +69,7 @@ export const TRACE_MAP = {
       // Go (models/), Rust (struct definitions in models/), Java (entities/)
       { label: 'Schema definitions', glob: /(?:schema|model|entity|migration|prisma)/i },
       // Type definitions: JS types.ts, Python types.py, Rust types.rs
+      // LANGUAGE EXEMPTION (tests/language-registry.test.mjs): type-definition file names per ecosystem convention.
       { label: 'Type definitions', glob: /(?:^|\/)types?\.(?:[jt]sx?|mjs|py|rs|go|java|kt)$/ },
       // ORM/database libs (any language)
       { label: 'Database configs', glob: /(?:drizzle|knex|sequelize|typeorm|sqlalchemy|alembic|django|diesel|sqlx|gorm|hibernate|active.?record)/i },
@@ -73,6 +79,7 @@ export const TRACE_MAP = {
     standard: 'ISO/IEC/IEEE 29119-3',
     sourcePatterns: [
       // Test files in any ecosystem (mirrors TEST_PATTERNS above)
+      // LANGUAGE EXEMPTION (tests/language-registry.test.mjs): test-file naming conventions, which differ per language.
       { label: 'Test files', glob: /\.(?:test|spec)\.(?:mjs|cjs|[jt]sx?)$|(?:^|\/)test_[^/]+\.py$|[^/]+_test\.py$|(?:^|\/)tests\.py$|_test\.go$|(?:Test|Spec|IT)\.(?:java|kt)$|(?:^|\/)tests?\/[^/]+\.(?:rs|py|rb|php)$|_(?:spec|test)\.rb$|Test\.php$/ },
       // Test runner configs: JS (jest/vitest/playwright/cypress), Python (pytest.ini/tox.ini), Rust (Cargo.toml has [[test]]),
       // Java (pom.xml/build.gradle), Go (no config file typically)
@@ -86,6 +93,7 @@ export const TRACE_MAP = {
       // Auth modules — semantic, language-agnostic
       { label: 'Auth modules', glob: /(?:auth|login|session|jwt|oauth|middleware|guard|csrf|cors|permissions?|policy)/i },
       // Secret configs — .env family + secrets.* / keyring patterns
+      // LANGUAGE EXEMPTION (tests/language-registry.test.mjs): a file-name convention (`secrets.yaml`), not a language list.
       { label: 'Secret configs', glob: /\.env(?:\.|$)|(?:^|\/)secrets?\.(?:py|js|ts|yaml|yml|json)$|keyring/i },
       // Gitignore + ignore files
       { label: 'Ignore files', glob: /^\.(?:git|docker|npm)ignore$/ },

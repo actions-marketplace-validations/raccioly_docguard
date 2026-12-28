@@ -3,14 +3,18 @@
  * Signals identify review candidates; they never authorize deletion.
  */
 
+import { specRoots, underSpecRoot } from '../shared-spec-roots.mjs';
 import { existsSync, readFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { gitMetadataStatus, runGit } from '../shared-git.mjs';
 import { dirname, resolve } from 'node:path';
 import { shouldIgnore } from '../shared-ignore.mjs';
 import { readSpecRegistry } from './spec-registry.mjs';
 import { readRetirementManifest } from './retirement-manifest.mjs';
+import { isRetiredStatus, parseLifecycleStatus } from './lifecycle-status.mjs';
+import { labelContext } from '../shared-labels.mjs';
 
-const RETIRED_STATUSES = new Set(['archived', 'deprecated', 'obsolete', 'superseded']);
+export { parseLifecycleStatus };
+
 const COMPLETION_STATUSES = new Set(['complete', 'completed']);
 const EXCLUDED_PREFIXES = ['.git', '.local', '.docguard'];
 const SUPPRESSIBLE_DELIVERY = new Set(['verified', 'released']);
@@ -32,29 +36,23 @@ function readVerifiedLivingSpecPaths(projectDir) {
 }
 
 function trackedFiles(projectDir) {
-  const result = spawnSync('git', ['ls-files', '-z'], {
-    cwd: projectDir,
-    encoding: 'utf8',
-    maxBuffer: 8 * 1024 * 1024,
+  const result = runGit(projectDir, ['ls-files', '-z'], {
+    operation: 'git ls-files (document lifecycle)', answers: [0], maxBuffer: 8 * 1024 * 1024,
   });
-  if (result.status !== 0) {
+  if (result.status !== 0 || result.error) {
     const error = result.error?.message || result.stderr || result.stdout || 'git ls-files failed';
+    const notGit = /not a git repository|must be run in a work tree/i.test(error);
     return {
       ok: false,
       files: [],
-      reason: /not a git repository|must be run in a work tree/i.test(error)
-        ? 'not-git'
-        : 'git-unavailable',
+      reason: notGit ? 'not-git' : 'git-unavailable',
       error: error.trim(),
+      // docguard.verdict-contract#FR-004: git is readable but this call failed;
+      // runGit recorded the gap, so the validator reports partial, not DLC003.
+      gap: !notGit && gitMetadataStatus(projectDir).status === 'ok',
     };
   }
   return { ok: true, files: result.stdout.split('\0').filter(Boolean), reason: null, error: null };
-}
-
-export function parseLifecycleStatus(content) {
-  const header = content.split('\n').slice(0, 40).join('\n');
-  const match = header.match(/(?:^|\n)\s*(?:#{1,6}\s*)?(?:\*\*)?Status(?::)?(?:\*\*)?\s*:?\s*(?:\*\*)?([^*\n]+)/i);
-  return match?.[1]?.trim() || null;
 }
 
 function completedTaskSignal(projectDir, path, content, tracked) {
@@ -81,11 +79,16 @@ export function scanDocumentLifecycle(projectDir, config = {}) {
         reason: inventory.ok ? 'manifest-invalid' : inventory.reason,
         error: inventory.error || retired.error,
         unreadable: [],
+        ...(inventory.gap ? { gap: true } : {}),
       },
     };
   }
   const tracked = new Set(inventory.files);
+  // spec 104 FR-014: the lifecycle label and the retired words of `docs.language`.
+  const labels = labelContext(config);
   const verifiedLivingSpecs = readVerifiedLivingSpecPaths(projectDir);
+  // docguard.spec-roots#FR-004: spec folders under every configured root (top-level specs/ by default).
+  const roots = specRoots(projectDir, config);
   const markdown = inventory.files.filter(path => /\.md$/i.test(path));
   const candidates = [];
   const unreadable = [];
@@ -111,9 +114,9 @@ export function scanDocumentLifecycle(projectDir, config = {}) {
       continue;
     }
     scanned++;
-    const status = parseLifecycleStatus(content);
+    const status = parseLifecycleStatus(content, labels);
     const normalizedStatus = status?.trim().toLowerCase() || null;
-    if (normalizedStatus && RETIRED_STATUSES.has(normalizedStatus)) {
+    if (normalizedStatus && isRetiredStatus(status, labels)) {
       candidates.push({
         code: 'DLC001',
         path,
@@ -126,7 +129,7 @@ export function scanDocumentLifecycle(projectDir, config = {}) {
     // docguard.document-lifecycle#FR-002: a verified living spec is kept
     // current on purpose, so its artifacts saying "Complete" are not a
     // retirement question either (the completed-task rule below agrees).
-    const livingArtifact = path.startsWith('specs/') && verifiedLivingSpecs.has(`${dirname(path)}/spec.md`);
+    const livingArtifact = underSpecRoot(path, projectDir, config, roots) && verifiedLivingSpecs.has(`${dirname(path)}/spec.md`);
     if (normalizedStatus && COMPLETION_STATUSES.has(normalizedStatus) && !livingArtifact) {
       candidates.push({
         code: 'DLC002',
@@ -137,7 +140,7 @@ export function scanDocumentLifecycle(projectDir, config = {}) {
       });
       continue;
     }
-    if (path.startsWith('specs/') && /(?:^|\/)spec\.md$/i.test(path)) {
+    if (underSpecRoot(path, projectDir, config, roots) && /(?:^|\/)spec\.md$/i.test(path)) {
       const tasks = completedTaskSignal(projectDir, path, content, tracked);
       if (tasks && !verifiedLivingSpecs.has(path)) {
         candidates.push({

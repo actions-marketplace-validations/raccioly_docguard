@@ -1,4 +1,5 @@
-import { remapDocPath } from '../shared-doc-roles.mjs';
+import { isExpired, splitWaiverMetadata } from '../waiver-metadata.mjs';
+import { resolveDocPath } from '../shared-doc-roles.mjs';
 /**
  * Structure Validator — Checks that all required CDD files exist
  *
@@ -15,13 +16,40 @@ import { remapDocPath } from '../shared-doc-roles.mjs';
 
 import { existsSync, readFileSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
-import { docHasSection } from '../shared.mjs';
+import { sectionState } from '../shared.mjs';
+import { acceptedFormsHint, headingMarkerIssues, idForEnglishLabel, LANGUAGE_NOT_SUPPORTED, unsupportedEntry } from '../shared-labels.mjs';
+import { documentLanguage } from '../shared-doc-language.mjs';
+import { profileSections, requiredSectionMap } from '../authoring-contract.mjs';
 import { isUneditedScaffold, scaffoldEvidence } from '../shared-scaffold.mjs';
 import { mkFinding, resultFromFindings } from '../findings.mjs';
+import { contractFields } from '../shared-result-contract.mjs';
 import { measureInstructionChains, DEFAULT_INSTRUCTION_BUDGET } from '../scanners/agent-instructions.mjs';
+import { backupLeftovers } from '../shared-backup-documents.mjs';
 
 // An allowance this far above the chain's size is slack in the ratchet.
 const ALLOWANCE_SLACK_BYTES = 1024;
+// STR008 lists this many backup copies by name, then says how many more there are.
+const MAX_BACKUP_FINDINGS = 10;
+
+/**
+ * Whether Structure's kind of check belongs to the project. It always does:
+ * every project has the documents, agent-instruction file and logs that
+ * `requiredFiles` names, and the drift log is checked in every run.
+ * @implements docguard.strict-by-default#FR-006
+ */
+export function applies() {
+  return { applies: true, evidence: 'every project has the required documents, agent-instruction file and logs that Structure checks' };
+}
+
+/**
+ * Whether Doc-Sections' kind of check belongs to the project. It always does:
+ * every project has canonical documents to hold the sections they require, and
+ * a project that has not written them yet is told to, not excused.
+ * @implements docguard.strict-by-default#FR-006
+ */
+export function appliesDocSections() {
+  return { applies: true, evidence: 'every project has canonical documents (architecture, data model, security, test spec, environment) whose required sections Doc-Sections checks' };
+}
 
 export function validateStructure(projectDir, config) {
   const findings = [];
@@ -98,7 +126,7 @@ export function validateStructure(projectDir, config) {
   const budgetCfg = config.agentInstructions || {};
   const maxBytes = Number.isInteger(budgetCfg.maxBytes) && budgetCfg.maxBytes > 0 ? budgetCfg.maxBytes : DEFAULT_INSTRUCTION_BUDGET;
   const allowances = budgetCfg.allowances && typeof budgetCfg.allowances === 'object' ? budgetCfg.allowances : {};
-  for (const chain of measureInstructionChains(projectDir)) {
+  for (const chain of measureInstructionChains(projectDir, config)) {
     total++;
     const allowance = Number.isInteger(allowances[chain.leaf]) ? allowances[chain.leaf] : null;
     const limit = allowance ?? maxBytes;
@@ -135,11 +163,50 @@ export function validateStructure(projectDir, config) {
     }
   }
 
-  return { name: 'structure', ...resultFromFindings(findings, { passed, total }) };
+  // A backup copy of a document inside a documentation directory (specs/100-file-kinds FR-013). Advisory: it adds
+  // no check to passed/total, so a project's counts do not move. The file is already out of every document check.
+  const leftovers = backupLeftovers(projectDir, config);
+  for (const path of leftovers.slice(0, MAX_BACKUP_FINDINGS)) {
+    findings.push(mkFinding({
+      code: 'STR008',
+      validator: 'structure',
+      severity: 'warn',
+      confidence: 'high',
+      disposition: 'act',
+      message: `${path} is named like a backup copy of a document and sits in a documentation directory; DocGuard reads no backup as a document`,
+      location: path,
+      suggestion: {
+        kind: 'fix',
+        text: `Delete ${path} (git keeps the history) or add it to .gitignore; if it is a real document, rename it or list it in fileKinds.own. \`docguard generate --force\` and \`init --force\` write a .bak beside the file they replace.`,
+      },
+    }));
+  }
+  if (leftovers.length > MAX_BACKUP_FINDINGS) {
+    findings.push(mkFinding({
+      code: 'STR008',
+      validator: 'structure',
+      severity: 'warn',
+      confidence: 'high',
+      disposition: 'act',
+      message: `...and ${leftovers.length - MAX_BACKUP_FINDINGS} more backup copies of documents in documentation directories`,
+      location: null,
+      suggestion: { kind: 'fix', text: 'Delete the backups above and re-run guard to list the rest' },
+    }));
+  }
+
+  return { name: 'structure', ...resultFromFindings(findings, { passed, total }), ...contractFields({
+    performed: total, found: findings.length > 0, ran: `checked ${total} required file(s) and instruction chain(s)`,
+    decide: applies,
+    empty: () => ({ note: 'Structure checked no required file or instruction chain, although every project has them.', howToConfigure: 'Structure checks the files named in requiredFiles of .docguard.json and the drift log; run `docguard init` to write the file set.' }),
+  }) };
 }
 
 /**
  * Check that canonical doc files contain required sections
+ * @implements docguard.document-languages#FR-005
+ * @implements docguard.document-languages#FR-009
+ * @implements docguard.document-languages#FR-010
+ * @implements docguard.document-languages#FR-011
  */
 export function validateDocSections(projectDir, config) {
   const findings = [];
@@ -147,27 +214,26 @@ export function validateDocSections(projectDir, config) {
   let total = 0;
   const ptc = config.projectTypeConfig || {};
 
-  const requiredSections = {
-    'docs-canonical/ARCHITECTURE.md': ['## System Overview', '## Component Map', '## Tech Stack'],
-    'docs-canonical/DATA-MODEL.md': ptc.needsDatabase !== false
-      ? ['## Entities']
-      : [], // CLI/library projects don't need entity docs
-    'docs-canonical/SECURITY.md': ['## Authentication', '## Secrets Management'],
-    'docs-canonical/TEST-SPEC.md': ['## Test Categories', '## Coverage Rules'],
-    'docs-canonical/ENVIRONMENT.md': ptc.needsEnvVars !== false
-      ? ['## Environment Variables', '## Setup Steps']
-      : ['## Setup Steps'], // Always need setup steps, env vars optional
-  };
+  // docguard.authoring-contract#FR-002: the one registry `fix`, the score,
+  // explain and the Spec Kit skill also read. DATA-MODEL's Entities and
+  // ENVIRONMENT's variables are exempt for projects without them.
+  const requiredSections = requiredSectionMap(ptc);
+  // spec 104: the label context of `docs.language` (null for an English project,
+  // which keeps today's matcher). A section the language cannot be judged for is
+  // listed, not counted, so it neither fails nor passes silently.
+  const notSupported = [];
 
   for (const [defaultFile, sections] of Object.entries(requiredSections)) {
-    const file = remapDocPath(config, defaultFile);
+    const file = resolveDocPath(projectDir, config, defaultFile);
     const fullPath = resolve(projectDir, file);
     if (!existsSync(fullPath)) continue;
 
     const content = readFileSync(fullPath, 'utf-8');
+    const unjudged = [];
+    // spec 104 FR-021: the document's own language (its name) over `docs.language`; null for an English project.
+    const labels = documentLanguage(config, file);
 
     for (const section of sections) {
-      total++;
       // Match a real heading (H2–H6), not a substring in a TOC link or code
       // block. v0.24: synonym- and section-number-tolerant via docHasSection, so
       // arc42/C4 docs ("## 5.4 Layer boundaries", "## Building Block View")
@@ -186,13 +252,24 @@ export function validateDocSections(projectDir, config) {
       // Reason must start with an actual letter or digit (not `>` from `-->`
       // and not whitespace). This makes sure `<!-- ... n/a -->` (no reason)
       // is rejected, while `<!-- ... n/a — CLI tool -->` is accepted.
+      // docguard.accountable-suppressions#FR-004: an expired marker, or one with
+      // unreadable owner/expiry metadata, no longer owns the absence.
       const naRe = new RegExp(
-        '<!--\\s*docguard:section\\s+' + slug.replace(/-/g, '[-_]') + '\\s+n/a\\s*[—-]+\\s*[A-Za-z0-9]',
+        '<!--\\s*docguard:section\\s+' + slug.replace(/-/g, '[-_]') + '\\s+n/a\\s*[—-]+\\s*([A-Za-z0-9][\\s\\S]*?)(?:\\s*-->|$)',
         'i'
       );
-      if (docHasSection(content, section)) {
+      const naMatch = naRe.exec(content);
+      const naMeta = naMatch ? splitWaiverMetadata(naMatch[1].split('-->')[0].trim()) : null;
+      const state = sectionState(content, section, labels);
+      const owned = naMeta && !naMeta.problem && !isExpired(naMeta.expires);
+      if (state === 'unsupported' && !owned) {
+        unjudged.push(idForEnglishLabel(section));
+        continue;
+      }
+      total++;
+      if (state === 'present') {
         passed++;
-      } else if (naRe.test(content)) {
+      } else if (owned) {
         // v0.16-P7: explicit N/A — counts as passed (the project has owned
         // the absence) and doesn't pollute the warnings list.
         passed++;
@@ -202,7 +279,8 @@ export function validateDocSections(projectDir, config) {
           validator: 'docSections',
           severity: 'warn',
           message: `${file}: missing section "${section}". ` +
-            `If genuinely not applicable, add: <!-- docguard:section ${slug} n/a — your reason -->`,
+            `If genuinely not applicable, add: <!-- docguard:section ${slug} n/a — your reason -->` +
+            acceptedFormsHint(idForEnglishLabel(section), labels),
           location: file,
           suggestion: {
             kind: 'suppress',
@@ -211,6 +289,20 @@ export function validateDocSections(projectDir, config) {
           },
         }));
       }
+    }
+
+    if (unjudged.length) notSupported.push(unsupportedEntry(file, unjudged, labels));
+
+    // STR009 (spec 104 FR-009): a heading marker that cannot work as written.
+    for (const issue of headingMarkerIssues(content)) {
+      findings.push(mkFinding({
+        code: 'STR009',
+        validator: 'docSections',
+        severity: 'warn',
+        message: `${file}: ${issue.message}`,
+        location: file,
+        suggestion: { kind: 'fix', text: 'Put <!-- docguard:heading <id> --> on the next non-blank line under the heading it names, with an id from the closed list (`docguard explain STR009`)' },
+      }));
     }
 
     // An unedited scaffold: nothing a reader wrote beyond the template. The
@@ -237,5 +329,58 @@ export function validateDocSections(projectDir, config) {
     }
   }
 
-  return { name: 'doc-sections', ...resultFromFindings(findings, { passed, total }) };
+  // docguard.authoring-contract#FR-006: a profile's extra sections (the
+  // enterprise-ai profile's Risk Assessment and Threat Model). Advisory, and kept
+  // out of passed/total so a project's counts do not move until it promotes STR007.
+  for (const [defaultFile, headings] of Object.entries(profileSections(config))) {
+    const file = resolveDocPath(projectDir, config, defaultFile);
+    const fullPath = resolve(projectDir, file);
+    if (!existsSync(fullPath)) continue;
+    const content = readFileSync(fullPath, 'utf-8');
+    const unjudged = [];
+    const labels = documentLanguage(config, file);
+    for (const heading of headings) {
+      const slug = heading.toLowerCase().replace(/[^a-z0-9\s-]/g, '').replace(/\s+/g, '-');
+      const owned = new RegExp(`<!--\\s*docguard:section\\s+${slug.replace(/-/g, '[-_]')}\\s+n/a\\s*[—-]+\\s*[A-Za-z0-9]`, 'i').test(content);
+      const state = sectionState(content, `## ${heading}`, labels);
+      if (state === 'present' || owned) continue;
+      if (state === 'unsupported') { unjudged.push(idForEnglishLabel(heading)); continue; }
+      findings.push(mkFinding({
+        code: 'STR007',
+        validator: 'docSections',
+        severity: 'warn',
+        message: `${file}: missing section "${heading}", which the active profile requires. If genuinely not applicable, add: <!-- docguard:section ${slug} n/a — your reason -->` + acceptedFormsHint(idForEnglishLabel(heading), labels),
+        location: file,
+        suggestion: { kind: 'suppress', text: 'Add the section, or own the absence with the inline N/A marker', pragma: `<!-- docguard:section ${slug} n/a — your reason -->` },
+      }));
+    }
+    if (unjudged.length) {
+      const at = notSupported.findIndex(n => n.path === file);
+      const ids = at >= 0 ? [...notSupported[at].sections, ...unjudged] : unjudged;
+      if (at >= 0) notSupported[at] = unsupportedEntry(file, ids, labels);
+      else notSupported.push(unsupportedEntry(file, ids, labels));
+    }
+  }
+
+  // A section that was read and could not be judged is a check DocGuard could
+  // not make, not one it made: it is listed in `unexaminedDocuments` with the
+  // cause `language-not-supported`, which strict reads as could-not-read
+  // (spec 104 FR-011, FR-019). Only when nothing at all was judged is the
+  // validator empty for that cause.
+  return { name: 'doc-sections', ...resultFromFindings(findings, { passed, total }), ...contractFields({
+    performed: total, found: findings.length > 0,
+    ran: `checked ${total} required section(s) of the canonical documents that exist`,
+    decide: appliesDocSections,
+    empty: () => notSupported.length
+      ? {
+        emptyCause: LANGUAGE_NOT_SUPPORTED,
+        note: `Doc-Sections read ${notSupported.map(n => n.path).join(', ')} and judged no section: ${notSupported[0].reason}.`,
+        howToConfigure: notSupported[0].howToConfigure,
+      }
+      : {
+        emptyCause: 'needs-declaration',
+        note: 'Doc-Sections found none of the canonical documents whose required sections it checks (docs-canonical/ARCHITECTURE.md, DATA-MODEL.md, SECURITY.md, TEST-SPEC.md, ENVIRONMENT.md).',
+        howToConfigure: 'Write at least one canonical document, for example docs-canonical/ARCHITECTURE.md with its required sections (`docguard init` creates the skeletons, `docguard generate --plan` lists what each section should say); Doc-Sections then checks the sections of every document that exists.',
+      },
+  }), ...(notSupported.length ? { unexaminedDocuments: notSupported } : {}) };
 }

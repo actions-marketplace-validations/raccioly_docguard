@@ -21,6 +21,7 @@
  */
 
 import { findSectionHeading } from '../shared.mjs';
+import { firstAlias, idForEnglishLabel } from '../shared-labels.mjs';
 
 const OPEN_RE = /^[ \t]*<!--\s*docguard:section\b([^>]*?)-->[ \t]*$/;
 const CLOSE_RE = /^[ \t]*<!--\s*\/docguard:section\s*-->[ \t]*$/;
@@ -58,15 +59,30 @@ export function parseSections(content) {
   return inspectSections(content).sections;
 }
 
-/** Parse sections and retain malformed-marker evidence for write authorization. */
+/**
+ * Parse sections and retain malformed-marker evidence for write authorization.
+ * @implements docguard.document-languages#FR-002
+ */
 export function inspectSections(content) {
   const lines = String(content).split('\n');
   const sections = [];
   const issues = [];
   let open = null;
+  let fence = null;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
+    const fenceMatch = line.match(/^\s{0,3}(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const char = fenceMatch[1][0];
+      const len = fenceMatch[1].length;
+      if (!fence) { fence = { char, len }; continue; }
+      if (fence.char === char && len >= fence.len && line.slice(fenceMatch[0].length).trim() === '') {
+        fence = null;
+      }
+      continue;
+    }
+    if (fence) continue;
     if (CLOSE_RE.test(line)) {
       if (open !== null) {
         sections.push({
@@ -83,9 +99,15 @@ export function inspectSections(content) {
     }
     const om = line.match(OPEN_RE);
     if (om) {
+      // A comment with no `id=` (the `n/a` marker, a bare id) names a section
+      // but does not open a bounded block: it has nothing to close, so it
+      // neither abandons an open block nor leaves one open
+      // (docguard.document-languages#FR-002).
+      const attrs = parseAttrs(om[1] || '');
+      if (!Object.hasOwn(attrs, 'id')) continue;
       // Abandon any still-open (malformed) section; start fresh here.
       if (open !== null) issues.push({ code: 'nested-or-unclosed', line: open.openLine + 1 });
-      open = { attrs: parseAttrs(om[1] || ''), openLine: i };
+      open = { attrs, openLine: i };
     }
   }
   if (open !== null) issues.push({ code: 'unclosed', line: open.openLine + 1 });
@@ -155,14 +177,25 @@ export function replaceSection(content, id, newBody) {
  * first heading), or 'end' (default, appended).
  *
  * With `heading`, a new section is titled: when the document already has a
- * heading that satisfies it (same text or a known synonym — the init
- * template's `## Tech Stack`), the section goes directly under that heading;
- * otherwise `## <heading>` is written above the marker. The heading sits
- * outside the marker, so regeneration never rewrites it
+ * heading that satisfies it (same text, a known synonym — the init template's
+ * `## Tech Stack` — a `docguard:heading` marker, or an alias of `docs.language`),
+ * the section goes directly under that heading (after its marker, so the marker
+ * stays the next line); otherwise `## <heading>` is written above the marker. The
+ * heading sits outside the marker, so regeneration never rewrites it
  * (docguard.generated-docs-consistency#FR-003).
- * @returns {{ content: string, action: 'replaced'|'inserted'|'unchanged' }}
+ *
+ * `labels` is the project's `labelContext(config)` (spec 104 D7, FR-008). An
+ * English project (null, or `en`) gets the English heading, followed by its id
+ * marker when the heading is one the registry knows (FR-023).
+ * For a language with a built-in set the new heading is the first alias plus
+ * `<!-- docguard:heading <id> -->`; an English heading is never written into a
+ * translated document. When the language has no set, or the heading has no alias
+ * (a generator heading outside the registry), the block is written without a
+ * heading and `languageNotSupported` names the English heading it did not write.
+ * @returns {{ content: string, action: 'replaced'|'inserted'|'unchanged', languageNotSupported?: string }}
+ * @implements docguard.document-languages#FR-008
  */
-export function upsertSection(content, id, newBody, { source = 'code', position = 'end', heading = null } = {}) {
+export function upsertSection(content, id, newBody, { source = 'code', position = 'end', heading = null, labels = null } = {}) {
   if (getSection(content, id)) {
     const r = replaceSection(content, id, newBody);
     return { content: r.content, action: r.replaced ? 'replaced' : 'unchanged' };
@@ -170,16 +203,32 @@ export function upsertSection(content, id, newBody, { source = 'code', position 
 
   let block = renderSection(id, newBody, { source });
   const lines = String(content).split('\n');
+  let languageNotSupported;
 
   if (heading) {
-    const host = findSectionHeading(content, heading);
+    const host = findSectionHeading(content, heading, labels);
     if (host >= 0) {
-      const before = lines.slice(0, host + 1);
-      const after = lines.slice(host + 1);
+      // A marker directly under the host stays the next line: the block goes after it.
+      let at = host;
+      let next = host + 1;
+      while (next < lines.length && lines[next].trim() === '') next++;
+      if (next < lines.length && /^[ \t]*<!--\s*docguard:heading\s+[A-Za-z0-9][\w-]*\s*-->[ \t]*$/.test(lines[next])) at = next;
+      const before = lines.slice(0, at + 1);
+      const after = lines.slice(at + 1);
       while (after.length && after[0].trim() === '') after.shift();
       return { content: [...before, '', block, '', ...after].join('\n'), action: 'inserted' };
     }
-    block = `## ${heading}\n\n${block}`;
+    if (!labels || labels.language === 'en') {
+      // The marker makes the new heading language-ready (spec 104 FR-023); a
+      // heading outside the registry has no id and so no marker.
+      const headingId = idForEnglishLabel(heading);
+      block = `## ${heading}\n${headingId ? `<!-- docguard:heading ${headingId} -->\n` : ''}\n${block}`;
+    } else {
+      const headingId = idForEnglishLabel(heading);
+      const alias = headingId ? firstAlias(headingId, labels) : null;
+      if (alias) block = `## ${alias}\n<!-- docguard:heading ${headingId} -->\n\n${block}`;
+      else languageNotSupported = heading;
+    }
   }
 
   // Insert after a named section.
@@ -189,7 +238,7 @@ export function upsertSection(content, id, newBody, { source = 'code', position 
     if (target) {
       const before = lines.slice(0, target.closeLine + 1);
       const after = lines.slice(target.closeLine + 1);
-      return { content: [...before, '', block, ...after].join('\n'), action: 'inserted' };
+      return { content: [...before, '', block, ...after].join('\n'), action: 'inserted', ...(languageNotSupported ? { languageNotSupported } : {}) };
     }
   }
 
@@ -199,11 +248,11 @@ export function upsertSection(content, id, newBody, { source = 'code', position 
     if (hIdx >= 0) {
       const before = lines.slice(0, hIdx + 1);
       const after = lines.slice(hIdx + 1);
-      return { content: [...before, '', block, ...after].join('\n'), action: 'inserted' };
+      return { content: [...before, '', block, ...after].join('\n'), action: 'inserted', ...(languageNotSupported ? { languageNotSupported } : {}) };
     }
   }
 
   // Default: append at end (single trailing newline).
   const base = String(content).replace(/\n+$/, '');
-  return { content: `${base}\n\n${block}\n`, action: 'inserted' };
+  return { content: `${base}\n\n${block}\n`, action: 'inserted', ...(languageNotSupported ? { languageNotSupported } : {}) };
 }

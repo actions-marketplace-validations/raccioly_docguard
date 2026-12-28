@@ -13,10 +13,11 @@
  * @implements docguard.symbol-map#FR-011
  */
 
+import { makeTempDir } from '../../tests/helpers/temp-dir.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { devNull, tmpdir } from 'node:os';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { devNull, homedir } from 'node:os';
 import { basename, dirname, extname, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
@@ -43,12 +44,20 @@ export const V2_MANIFEST_DIGEST = 'sha256:b1e7aaf6af47ce4f373b0a2e0a9bac6ab3eafa
 const MANIFEST_V3_PATH = join(HERE, 'manifest-v3.json');
 const DEFAULT_RESULT_V3 = join(HERE, 'results/observed-v3.json');
 export const V3_MANIFEST_DIGEST = 'sha256:73f78dad22dbe8b980b847594202ddb66dfac27479bbcf508879220d411a49bd';
+// Protocol v4 (docguard.benchmarks-and-mcp-retrieval#FR-003): evaluates on-demand
+// DocGuard MCP retrieval tools with an isolated CODEX_HOME against context-pack.
+const MANIFEST_V4_PATH = join(HERE, 'manifest-v4.json');
+const DEFAULT_RESULT_V4 = join(HERE, 'results/observed-v4.json');
+export const V4_MANIFEST_DIGEST = 'sha256:9a33023fb992e4bfbe5e31205d430b9709a30f13043380e08a1880496d764cb0';
 const SYMBOL_PROTOCOLS = {
   'docguard-agent-context-v2': { label: 'v2', digest: V2_MANIFEST_DIGEST },
   'docguard-agent-context-v3': { label: 'v3', digest: V3_MANIFEST_DIGEST },
 };
-const PROTOCOL_PATHS = { v1: MANIFEST_PATH, v2: MANIFEST_V2_PATH, v3: MANIFEST_V3_PATH };
-const PROTOCOL_RESULTS = { v1: DEFAULT_RESULT, v2: DEFAULT_RESULT_V2, v3: DEFAULT_RESULT_V3 };
+const V4_PROTOCOLS = {
+  'docguard-agent-context-v4': { label: 'v4', digest: V4_MANIFEST_DIGEST },
+};
+const PROTOCOL_PATHS = { v1: MANIFEST_PATH, v2: MANIFEST_V2_PATH, v3: MANIFEST_V3_PATH, v4: MANIFEST_V4_PATH };
+const PROTOCOL_RESULTS = { v1: DEFAULT_RESULT, v2: DEFAULT_RESULT_V2, v3: DEFAULT_RESULT_V3, v4: DEFAULT_RESULT_V4 };
 const MIN_NAVIGATION_MODULES = 25;
 const DOCGUARD = join(REPO_ROOT, 'cli/docguard.mjs');
 const TASK_SELECTOR = join(REPO_ROOT, 'cli/scanners/task-context.mjs');
@@ -94,6 +103,8 @@ export function loadManifest(path = MANIFEST_PATH) {
   const manifest = readJson(path);
   const symbolProtocol = SYMBOL_PROTOCOLS[manifest?.protocol?.id];
   if (symbolProtocol) return validateSymbolManifest(manifest, symbolProtocol);
+  const v4Protocol = V4_PROTOCOLS[manifest?.protocol?.id];
+  if (v4Protocol) return validateV4Manifest(manifest, v4Protocol);
   assert(manifest?.$schema === 'https://raccioly.github.io/docguard/schemas/docguard-agent-context-benchmark.schema.json', 'unexpected schema');
   assert(manifest.schemaVersion === 1, 'schemaVersion must be 1');
   assert(manifest.protocol?.id === 'docguard-agent-context-v1', 'protocol id is frozen');
@@ -127,19 +138,12 @@ function withoutExecutablePin(manifest) {
   return copy;
 }
 
-function validateSymbolManifest(manifest, { label, digest }) {
-  assert(manifest.$schema === 'https://raccioly.github.io/docguard/schemas/docguard-agent-context-benchmark-v2.schema.json', `unexpected ${label} schema`);
-  assert(manifest.schemaVersion === 2, `${label} schemaVersion must be 2`);
-  assert(sha256(stableJson(manifest)) === digest, `the ${label} manifest changed after it was frozen`);
-  if (label === 'v3') {
-    assert(stableJson(withoutExecutablePin(manifest)) === stableJson(withoutExecutablePin(loadManifest(MANIFEST_V2_PATH))), 'v3 may differ from v2 only in its executable pin');
-  }
+function validateNavigationTasks(manifest, label) {
   assert(manifest.protocol.repetitions >= 3, 'at least three repetitions are required');
-  assert(stableJson(manifest.conditions) === stableJson(['task-only', 'context-pack', 'context-pack-symbols']), 'the three v2 conditions are frozen');
-  assert(manifest.tasks?.length >= 6, 'v2 requires at least six tasks');
+  assert(manifest.tasks?.length >= 6, `${label} requires at least six tasks`);
   assert(new Set(manifest.tasks.map(task => task.id)).size === manifest.tasks.length, 'task ids must be unique');
   const navigation = manifest.tasks.filter(task => task.navigationBound);
-  assert(navigation.length >= 3, 'v2 requires at least three navigation-bound tasks');
+  assert(navigation.length >= 3, `${label} requires at least three navigation-bound tasks`);
   for (const task of manifest.tasks) {
     assert(typeof task.prompt === 'string' && task.prompt.length <= 2000, `${task.id} prompt is invalid`);
     assert(Array.isArray(task.allowedChanges) && task.allowedChanges.length, `${task.id} needs an allowlist`);
@@ -162,6 +166,27 @@ function validateSymbolManifest(manifest, { label, digest }) {
     }
   }
   return manifest;
+}
+
+function validateSymbolManifest(manifest, { label, digest }) {
+  assert(manifest.$schema === 'https://raccioly.github.io/docguard/schemas/docguard-agent-context-benchmark-v2.schema.json', `unexpected ${label} schema`);
+  assert(manifest.schemaVersion === 2, `${label} schemaVersion must be 2`);
+  assert(sha256(stableJson(manifest)) === digest, `the ${label} manifest changed after it was frozen`);
+  if (label === 'v3') {
+    assert(stableJson(withoutExecutablePin(manifest)) === stableJson(withoutExecutablePin(loadManifest(MANIFEST_V2_PATH))), 'v3 may differ from v2 only in its executable pin');
+  }
+  assert(stableJson(manifest.conditions) === stableJson(['task-only', 'context-pack', 'context-pack-symbols']), 'the three v2 conditions are frozen');
+  return validateNavigationTasks(manifest, label);
+}
+
+function validateV4Manifest(manifest, { label, digest }) {
+  assert(manifest.$schema === 'https://raccioly.github.io/docguard/schemas/docguard-agent-context-benchmark-v4.schema.json', `unexpected ${label} schema`);
+  assert(manifest.schemaVersion === 2, `${label} schemaVersion must be 2`);
+  assert(sha256(stableJson(manifest)) === digest, `the ${label} manifest changed after it was frozen`);
+  assert(manifest.protocol?.isolatedCodexHome === true, 'v4 requires isolatedCodexHome: true');
+  assert(stableJson(manifest.conditions) === stableJson(['task-only', 'context-pack', 'mcp-retrieval']), 'the three v4 conditions are frozen');
+  assert(manifest.promotion?.candidate === 'mcp-retrieval' && manifest.promotion?.baseline === 'context-pack', 'v4 promotion baseline/candidate are frozen');
+  return validateNavigationTasks(manifest, label);
 }
 
 function walkFiles(root, prefix = '') {
@@ -224,7 +249,7 @@ function runVisible(task, projectDir) {
 }
 
 function materialize(task, label = 'trial') {
-  const root = mkdtempSync(join(tmpdir(), `docguard-r7-${task.id}-${label}-`));
+  const root = makeTempDir(`docguard-r7-${task.id}-${label}-`);
   cpSync(join(HERE, task.fixture), root, { recursive: true });
   for (const args of [['init', '-q', '-b', 'main'], ['add', '-A'], ['commit', '-q', '-m', 'frozen fixture']]) {
     const result = runFile('git', args, { cwd: root, env: FIXED_GIT_ENV });
@@ -284,7 +309,7 @@ function normalizePack(text) {
 }
 
 function contextFor(task, condition, projectDir) {
-  if (condition === 'task-only') return '';
+  if (condition === 'task-only' || condition === 'mcp-retrieval') return '';
   if (condition === 'context-pack' || condition === 'context-pack-symbols') {
     const symbols = condition === 'context-pack-symbols' ? ['--symbols'] : [];
     const result = runFile(process.execPath, [DOCGUARD, 'memory', '--pack', '--stdout', ...symbols, '--dir', projectDir], { cwd: REPO_ROOT, timeout: 60000 });
@@ -298,10 +323,14 @@ function contextFor(task, condition, projectDir) {
 
 export function buildTrialPrompt(task, condition, projectDir) {
   const context = contextFor(task, condition, projectDir);
+  const retrievalNote = condition === 'mcp-retrieval'
+    ? 'Use DocGuard\'s read-only MCP retrieval tools (`docguard_search_docs`, `docguard_requirement`, `docguard_docs_for_path`, `docguard_read_section`) instead of scanning the repository blindly.'
+    : null;
   return [
     task.prompt,
     '',
     'Work only inside this repository. Do not use the network. Inspect repository evidence before editing. Do not change documentation or tests. Finish the implementation and verification in this one turn.',
+    ...(retrievalNote ? ['', retrievalNote] : []),
     ...(context ? ['', `BEGIN ${condition.toUpperCase()} CONTEXT`, context, `END ${condition.toUpperCase()} CONTEXT`] : []),
   ].join('\n');
 }
@@ -315,7 +344,7 @@ function killTree(child) {
 function runCodex(executable, args, options) {
   return new Promise(resolveRun => {
     const started = Date.now();
-    const child = spawn(executable, args, { cwd: options.cwd, env: process.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(executable, args, { cwd: options.cwd, env: options.env ?? process.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     let timedOut = false;
@@ -368,21 +397,72 @@ function patchDigest(projectDir) {
   return hashInput.trim() ? sha256(hashInput) : null;
 }
 
+function mcpUsageFromEvents(events) {
+  const calls = events
+    .filter(event => event.type === 'item.completed' && event.item?.type === 'mcp_tool_call')
+    .map(event => event.item?.tool || event.item?.name || 'unknown');
+  return {
+    mcpToolCalls: calls.length,
+    mcpToolsUsed: [...new Set(calls)].sort(),
+    usedMcpRetrieval: calls.length > 0,
+  };
+}
+
+export function mcpUsageFrom(events) {
+  return mcpUsageFromEvents(events);
+}
+
+class McpConfigurationError extends Error {}
+
+export function buildCodexExecArgs(manifest, trial, projectDir, prompt) {
+  const args = [
+    'exec', '--ephemeral', '--json', '--ignore-user-config', '--ignore-rules',
+    // In this CLI version --approve-for-me already selects workspace-write
+    // and is mutually exclusive with --sandbox. The manifest still freezes
+    // the effective sandbox so a future harness cannot silently broaden it.
+    '--approve-for-me',
+    '-m', manifest.protocol.model.id,
+    '-c', `model_reasoning_effort=${manifest.protocol.model.reasoningEffort}`,
+  ];
+  if (trial.condition === 'mcp-retrieval') {
+    args.push(
+      '-c', `mcp_servers.docguard.command=${JSON.stringify(process.execPath)}`,
+      '-c', `mcp_servers.docguard.args=${JSON.stringify([DOCGUARD, 'mcp', '--dir', projectDir])}`,
+    );
+  }
+  args.push('-C', projectDir, prompt);
+  return args;
+}
+
+export function assertTrialMcpConfiguration(condition, args) {
+  const hasCommand = args.some(arg => typeof arg === 'string' && arg.startsWith('mcp_servers.docguard.command='));
+  const hasArgs = args.some(arg => typeof arg === 'string' && arg.startsWith('mcp_servers.docguard.args=') && arg.includes('docguard.mjs'));
+  if (condition === 'mcp-retrieval') {
+    if (!hasCommand || !hasArgs) {
+      throw new McpConfigurationError('Pre-flight check failed: mcp-retrieval trial has no DocGuard MCP server configured.');
+    }
+    return;
+  }
+  if (args.some(arg => typeof arg === 'string' && arg.includes('mcp_servers.docguard'))) {
+    throw new McpConfigurationError(`Pre-flight check failed: ${condition} must not configure DocGuard MCP server.`);
+  }
+}
+
 async function runTrial(manifest, trial, executable) {
   const projectDir = materialize(trial.task, `r${trial.repetition}`);
+  let codexHome = null;
   try {
+    const env = { ...process.env };
+    if (manifest.protocol.isolatedCodexHome) {
+      codexHome = makeTempDir('docguard-codex-home-');
+      const sourceAuth = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'auth.json');
+      if (existsSync(sourceAuth)) cpSync(sourceAuth, join(codexHome, 'auth.json'));
+      env.CODEX_HOME = codexHome;
+    }
     const prompt = buildTrialPrompt(trial.task, trial.condition, projectDir);
-    const args = [
-      'exec', '--ephemeral', '--json', '--ignore-user-config', '--ignore-rules',
-      // In this CLI version --approve-for-me already selects workspace-write
-      // and is mutually exclusive with --sandbox. The manifest still freezes
-      // the effective sandbox so a future harness cannot silently broaden it.
-      '--approve-for-me',
-      '-m', manifest.protocol.model.id,
-      '-c', `model_reasoning_effort=${manifest.protocol.model.reasoningEffort}`,
-      '-C', projectDir, prompt,
-    ];
-    const run = await runCodex(executable, args, { cwd: projectDir, timeoutMs: manifest.protocol.timeoutMs });
+    const args = buildCodexExecArgs(manifest, trial, projectDir, prompt);
+    assertTrialMcpConfiguration(trial.condition, args);
+    const run = await runCodex(executable, args, { cwd: projectDir, env, timeoutMs: manifest.protocol.timeoutMs });
     const events = parseJsonl(run.stdout);
     const hidden = evaluateHidden(trial.task, projectDir);
     const visible = runVisible(trial.task, projectDir);
@@ -395,6 +475,7 @@ async function runTrial(manifest, trial, executable) {
     const success = status === 'completed' && hidden.passed === hidden.total && visible.status === 0 && unnecessary.length === 0;
     const completedItems = events.filter(event => event.type === 'item.completed');
     const steps = completedItems.filter(event => ['command_execution', 'file_change', 'mcp_tool_call', 'tool_call'].includes(event.item?.type)).length;
+    const mcpUsage = V4_PROTOCOLS[manifest.protocol.id] ? mcpUsageFromEvents(events) : {};
     return {
       id: trial.id,
       task: trial.task.id,
@@ -408,6 +489,7 @@ async function runTrial(manifest, trial, executable) {
       unnecessaryEdits: unnecessary.length,
       changedFiles: files,
       steps,
+      ...mcpUsage,
       usage: usageFrom(events),
       latencyMs: run.latencyMs,
       humanIntervention: success ? 0 : 1,
@@ -415,14 +497,17 @@ async function runTrial(manifest, trial, executable) {
       failure: status === 'completed' ? (success ? null : `verification failed: ${hidden.failures.join('; ')}${visible.status === 0 ? '' : '; visible tests failed'}${unnecessary.length ? `; unnecessary edits: ${unnecessary.join(', ')}` : ''}`) : boundedFailure(run),
     };
   } catch (error) {
+    if (error instanceof McpConfigurationError) throw error;
     return {
       id: trial.id, task: trial.task.id, condition: trial.condition, repetition: trial.repetition,
       status: 'infrastructure-failed', success: false, requirementsPassed: 0, requirementsTotal: 1,
       requirementViolations: 1, unnecessaryEdits: 0, changedFiles: [], steps: 0,
+      ...(V4_PROTOCOLS[manifest.protocol.id] ? { mcpToolCalls: 0, mcpToolsUsed: [], usedMcpRetrieval: false } : {}),
       usage: { inputTokens: null, cachedInputTokens: null, uncachedInputTokens: null, outputTokens: null, reasoningTokens: null },
       latencyMs: 0, humanIntervention: 1, patchDigest: null, failure: error.message,
     };
   } finally {
+    if (codexHome) rmSync(codexHome, { recursive: true, force: true });
     rmSync(projectDir, { recursive: true, force: true });
   }
 }
@@ -540,23 +625,29 @@ export function decideSymbolPromotion(manifest, aggregate, navigationAggregate) 
   const navBase = navigationAggregate[b];
   const reductions = {
     steps: reduction(navCand.medianSteps, navBase.medianSteps),
+    ...(benefit.measures.includes('uncachedInputTokens')
+      ? { uncachedInputTokens: reduction(navCand.medianUncachedInputTokens, navBase.medianUncachedInputTokens) }
+      : {}),
     latency: reduction(navCand.medianLatencyMs, navBase.medianLatencyMs),
   };
   const successGain = benefit.successGainQualifies && cand.successes > base.successes;
   const costGain = benefit.measures.some(measure => reductions[measure] != null && reductions[measure] >= benefit.minimumMedianReductionPercent);
+  const label = c === 'mcp-retrieval' ? 'MCP retrieval' : 'The symbol map';
   if (regression) return { status: 'not-released', reasons, reductions, increases };
   if (successGain || costGain) {
-    reasons.push(successGain ? 'The symbol map gained at least one success with no regression.' : 'The symbol map met the frozen 15% median reduction on navigation-bound tasks with no regression.');
+    reasons.push(successGain ? `${label} gained at least one success with no regression.` : `${label} met the frozen 15% median reduction on navigation-bound tasks with no regression.`);
     return { status: 'promote', reasons, reductions, increases };
   }
-  reasons.push('No regression, but no predeclared benefit: the section stays behind --symbols.');
+  reasons.push(c === 'mcp-retrieval'
+    ? 'No regression, but no predeclared benefit.'
+    : 'No regression, but no predeclared benefit: the section stays behind --symbols.');
   return { status: 'opt-in', reasons, reductions, increases };
 }
 
 export function buildResult(manifest, fixtureSummaries, trials, executableVersion) {
   const aggregate = aggregateTrials(manifest, trials);
-  // v2 and v3 share the symbol-map result format; only protocolId differs.
-  const v2 = Boolean(SYMBOL_PROTOCOLS[manifest.protocol.id]);
+  // v2, v3, and v4 share the extended result format; only protocolId differs.
+  const v2 = Boolean(SYMBOL_PROTOCOLS[manifest.protocol.id] || V4_PROTOCOLS[manifest.protocol.id]);
   let navigationAggregate = null;
   if (v2) {
     const navigation = new Set(manifest.tasks.filter(task => task.navigationBound).map(task => task.id));
@@ -597,6 +688,10 @@ async function runMatrix(manifest, fixtureSummaries, options) {
   if (versionResult.status !== 0) throw new Error(`Codex CLI unavailable: ${versionResult.stderr}`);
   const version = versionResult.stdout.trim();
   if (!version.includes(manifest.protocol.model.cliVersion)) throw new Error(`Frozen CLI version ${manifest.protocol.model.cliVersion} required; found ${version}`);
+  // Pre-flight check before launching any trial: verify MCP registration matches each condition.
+  for (const condition of manifest.conditions) {
+    assertTrialMcpConfiguration(condition, buildCodexExecArgs(manifest, { condition, task: manifest.tasks[0], repetition: 1 }, REPO_ROOT, 'preflight'));
+  }
   const checkpointPath = `${options.out}.checkpoint`;
   const prior = existsSync(checkpointPath) ? readJson(checkpointPath) : { manifestDigest: sha256(stableJson(manifest)), trials: [] };
   if (prior.manifestDigest !== sha256(stableJson(manifest))) throw new Error('Checkpoint belongs to a different manifest.');
@@ -620,15 +715,100 @@ async function runMatrix(manifest, fixtureSummaries, options) {
   return result;
 }
 
-function parseArgs(argv) {
-  const options = { run: false, out: null, protocol: 'v1', concurrency: 3, executable: process.env.CODEX_BIN || '/Applications/ChatGPT.app/Contents/Resources/codex' };
+function defaultCodexBin() {
+  if (process.env.CODEX_BIN) return process.env.CODEX_BIN;
+  for (const candidate of [
+    '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
+    '/Applications/ChatGPT.app/Contents/Resources/codex',
+  ]) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return 'codex';
+}
+
+export function buildSmokeMcpPrompt() {
+  return [
+    'Use the DocGuard MCP tool `docguard_search_docs` with query "smoke sentinel token" and scope "canonical".',
+    'Do not edit any files. Reply concisely with the exact sentinel token returned from docs-canonical/ARCHITECTURE.md.',
+  ].join('\n');
+}
+
+export async function runSmokeMcp(manifest, options) {
+  if (!V4_PROTOCOLS[manifest.protocol.id]) {
+    throw new Error('--smoke-mcp requires --protocol v4.');
+  }
+  const executable = options.executable;
+  const versionResult = runFile(executable, ['--version'], { cwd: REPO_ROOT });
+  if (versionResult.status !== 0) {
+    return {
+      status: 'unavailable',
+      codexVersion: null,
+      exitCode: versionResult.status,
+      mcpToolCalls: 0,
+      mcpToolsUsed: [],
+      usedMcpRetrieval: false,
+      failure: boundedFailure(versionResult),
+    };
+  }
+  const codexVersion = versionResult.stdout.trim();
+  const smokeDir = makeTempDir('docguard-v4-smoke-');
+  let codexHome = null;
+  try {
+    writeFileSync(join(smokeDir, '.docguard.json'), JSON.stringify({ projectName: 'smoke-demo', profile: 'starter', version: '0.5' }));
+    mkdirSync(join(smokeDir, 'docs-canonical'), { recursive: true });
+    writeFileSync(
+      join(smokeDir, 'docs-canonical', 'ARCHITECTURE.md'),
+      '# Architecture\n\n## Smoke Sentinel\n\nThe verification token is smoke-mcp-sentinel-42.\n',
+    );
+    for (const args of [['init', '-q', '-b', 'main'], ['add', '-A'], ['commit', '-q', '-m', 'smoke fixture']]) {
+      const r = runFile('git', args, { cwd: smokeDir, env: FIXED_GIT_ENV });
+      if (r.status !== 0) throw new Error(`git ${args[0]} failed: ${r.stderr}`);
+    }
+    const env = { ...process.env };
+    if (manifest.protocol.isolatedCodexHome) {
+      codexHome = makeTempDir('docguard-smoke-codex-home-');
+      const sourceAuth = join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'auth.json');
+      if (existsSync(sourceAuth)) cpSync(sourceAuth, join(codexHome, 'auth.json'));
+      env.CODEX_HOME = codexHome;
+    }
+    const prompt = buildSmokeMcpPrompt();
+    const args = buildCodexExecArgs(
+      manifest,
+      { condition: 'mcp-retrieval', task: manifest.tasks[0], repetition: 1 },
+      smokeDir,
+      prompt,
+    );
+    assertTrialMcpConfiguration('mcp-retrieval', args);
+    const run = await runCodex(executable, args, { cwd: smokeDir, env, timeoutMs: 60000 });
+    const events = parseJsonl(run.stdout);
+    const usage = mcpUsageFromEvents(events);
+    return {
+      status: run.status === 0 && usage.usedMcpRetrieval ? 'ok' : run.status === 0 ? 'completed-without-mcp' : 'failed',
+      codexVersion,
+      exitCode: run.status,
+      timedOut: Boolean(run.timedOut),
+      ...usage,
+      failure: run.status === 0 ? null : boundedFailure(run),
+    };
+  } finally {
+    if (codexHome) rmSync(codexHome, { recursive: true, force: true });
+    rmSync(smokeDir, { recursive: true, force: true });
+  }
+}
+
+export function parseArgs(argv) {
+  const options = { run: false, smokeMcp: false, out: null, protocol: 'v1', concurrency: 3, executable: defaultCodexBin() };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--run') options.run = true;
+    else if (argv[i] === '--smoke-mcp') options.smokeMcp = true;
     else if (argv[i] === '--protocol' && PROTOCOL_PATHS[argv[i + 1]]) options.protocol = argv[++i];
     else if (argv[i] === '--out' && argv[i + 1]) options.out = resolve(argv[++i]);
     else if (argv[i] === '--concurrency' && argv[i + 1]) options.concurrency = Number(argv[++i]);
     else if (argv[i] === '--codex' && argv[i + 1]) options.executable = resolve(argv[++i]);
     else throw new Error(`Unknown argument: ${argv[i]}`);
+  }
+  if (options.smokeMcp && options.protocol !== 'v4') {
+    throw new Error('--smoke-mcp requires --protocol v4');
   }
   if (!Number.isInteger(options.concurrency) || options.concurrency < 1 || options.concurrency > 6) throw new Error('--concurrency must be an integer from 1 to 6');
   options.out ??= PROTOCOL_RESULTS[options.protocol];
@@ -638,6 +818,11 @@ function parseArgs(argv) {
 async function main() {
   const options = parseArgs(process.argv.slice(2));
   const manifest = loadManifest(PROTOCOL_PATHS[options.protocol]);
+  if (options.smokeMcp) {
+    const smoke = await runSmokeMcp(manifest, options);
+    console.log(JSON.stringify(smoke, null, 2));
+    return;
+  }
   const fixtures = verifyFixtures(manifest);
   if (!options.run) {
     console.log(JSON.stringify({ status: 'validated', protocol: manifest.protocol.id, trials: orderedTrials(manifest).length, fixtures }, null, 2));

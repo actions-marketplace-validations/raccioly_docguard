@@ -15,10 +15,77 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve, basename } from 'node:path';
 import { c, PROFILES, SEVERITY_LEVELS } from './shared.mjs';
 import { CODES } from './findings.mjs';
-import { mergeIgnoreFile } from './shared-ignore.mjs';
+import { mergeIgnoreFile, normalizeIgnoreConfig } from './shared-ignore.mjs';
 import { detectProjectName, detectProjectProfile } from './scanners/project-type.mjs';
+import { resolveEnforcement } from './enforcement.mjs';
+import { readLabelConfig } from './shared-labels.mjs';
+import { ignoreMacrosProblem } from './shared-ignore-macros.mjs';
+import { ALL_VALIDATOR_KEYS, defaultValidatorConfig } from './validator-registry.mjs';
 
-export function loadConfig(projectDir) {
+// The mode resolves in one place (specs/097-strict-by-default FR-001); it lives
+// beside profile resolution for callers, and in enforcement.mjs so a module that
+// only reads results never pulls the loader.
+export { resolveEnforcement };
+
+/** Document roles a role-scoped `findingSeverity` value may name (spec 095 FR-010). */
+export const FINDING_SEVERITY_ROLES = Object.freeze(['agent-instruction', 'canonical']);
+
+const reportedLabelProblems = new Set();
+
+/**
+ * `docs.language` and `docs.labelAliases` (spec 104 FR-007). A malformed value is
+ * reported on stderr once per process and dropped, so the run continues as
+ * English only (or without that alias), as `severity` values do; it never throws.
+ * The cleaned values are written back so every later reader sees only valid ones.
+ */
+/** @implements docguard.document-languages#FR-007 */
+function applyLabelConfig(merged) {
+  const docs = merged.docs;
+  if (!docs || typeof docs !== 'object' || Array.isArray(docs)) return;
+  if (docs.language === undefined && docs.labelAliases === undefined) return;
+  const read = readLabelConfig(docs);
+  for (const problem of read.problems) {
+    if (reportedLabelProblems.has(problem)) continue;
+    reportedLabelProblems.add(problem);
+    console.error(`${c.yellow}⚠ .docguard.json: ${problem}${c.reset}`);
+  }
+  if (docs.language !== undefined && !read.language) delete docs.language;
+  if (docs.labelAliases !== undefined) {
+    if (docs.labelAliases && typeof docs.labelAliases === 'object' && !Array.isArray(docs.labelAliases)) docs.labelAliases = read.aliases;
+    else delete docs.labelAliases;
+  }
+}
+
+/**
+ * `docs.glossary` (spec 105 FR-001): a project-relative `.md` path inside the
+ * project. A malformed value is reported on stderr once per process and dropped,
+ * so the lookup falls back to docs/GLOSSARY.md, as a bad `docs.language` does.
+ * @implements docguard.glossary-and-plain-writing#FR-001
+ */
+function applyGlossaryConfig(merged) {
+  const docs = merged.docs;
+  if (!docs || typeof docs !== 'object' || Array.isArray(docs) || docs.glossary === undefined) return;
+  const value = docs.glossary;
+  const parts = typeof value === 'string' ? value.replace(/\\/g, '/').split('/') : [];
+  const ok = typeof value === 'string' && /\.md$/i.test(value) && !/^([A-Za-z]:|\/)/.test(value)
+    && !parts.some(p => p === '..' || p.toLowerCase() === '.git');
+  if (ok) return;
+  const problem = `docs.glossary must be a project-relative path to a .md file inside the project, got ${JSON.stringify(value)}; using the default lookup (docs/GLOSSARY.md)`;
+  if (!reportedLabelProblems.has(problem)) {
+    reportedLabelProblems.add(problem);
+    console.error(`${c.yellow}⚠ .docguard.json: ${problem}${c.reset}`);
+  }
+  delete docs.glossary;
+}
+
+export class ConfigError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'ConfigError';
+  }
+}
+
+export function loadConfig(projectDir, opts = {}) {
   const configPath = resolve(projectDir, '.docguard.json');
   const defaults = {
     // v0.26 (Bug #4): read the declared name from the root manifest
@@ -71,30 +138,12 @@ export function loadConfig(projectDir) {
       routes: 'src/routes/**/*.{ts,js,py,java}',
       tests: 'tests/**/*.test.{ts,js,py,java}',
     },
-    validators: {
-      structure: true,
-      docsSync: true,
-      drift: true,
-      changelog: true,
-      architecture: false,
-      testSpec: true,
-      security: false,
-      environment: true,
-      freshness: true,
-      documentLifecycle: true,
-      specRegistry: true,
-      docDependency: true, // opt-in by declaration: not applicable until a section declares covers=
-      requirementAnchors: true, // opt-in: not applicable without .docguard-anchor-lock.jsonl or anchors.enabled
-      pathScopedRules: true, // not applicable without agent instruction files
-      docOwnership: true, // not applicable without an ownership block or .devin/wiki.json
-      evidence: true,
-      // v0.31.0 — all three default ON. Soft (confidence:low, never break CI),
-      // heuristic (field cases require ongoing precision checks), and quiet when
-      // not applicable (no diff / no API-reference doc). api-doc-smells is
-      // Detection yield and false positives must be measured per supported syntax.
-      diffSuspicion: true,
-      referenceExistence: true,
-      apiDocSmells: true,
+    validators: defaultValidatorConfig(),
+    codeComments: {
+      mode: 'verified',
+      minProseLines: null,
+      allowExportedDocstrings: true,
+      minBodyChangeRatio: 0.3,
     },
     findingSeverity: {},
   };
@@ -102,6 +151,9 @@ export function loadConfig(projectDir) {
   if (existsSync(configPath)) {
     try {
       const userConfig = JSON.parse(readFileSync(configPath, 'utf-8'));
+      if (!userConfig || typeof userConfig !== 'object' || Array.isArray(userConfig)) {
+        throw new Error('.docguard.json must be a JSON object');
+      }
 
       // Apply profile presets BEFORE merging user config
       // Profile sets the baseline, user config can override anything
@@ -119,6 +171,11 @@ export function loadConfig(projectDir) {
       // list (docguard.dogfood-findings#FR-001).
       if (typeof merged.requiredFiles?.agentFile === 'string') merged.requiredFiles.agentFile = [merged.requiredFiles.agentFile];
       merged.profile = profileName;
+      // The `validators: false` entries the project wrote, itself or through its profile. A key
+      // the registry defaults to off is not one: strict runs it without saying it ignored a setting.
+      const writtenOff = Object.entries({ ...(profilePreset?.validators || {}), ...(normalizeConfig(userConfig).validators || {}) })
+        .filter(([, value]) => value === false).map(([key]) => key);
+      Object.defineProperty(merged, 'validatorsWrittenOff', { value: writtenOff, enumerable: false });
 
       // v0.24: severity accepts only high|medium|low and changes EXIT-CODE
       // weight — it never mutes a warning from display. A value like "off"
@@ -137,11 +194,41 @@ export function loadConfig(projectDir) {
           if (!Object.hasOwn(CODES, code)) {
             throw new Error(`findingSeverity.${code} is not a known finding code`);
           }
+          // docguard.recorded-document-reviews#FR-010: { "<role>": level } scopes a level to a document role.
+          if (val && typeof val === 'object' && !Array.isArray(val)) {
+            for (const [role, level] of Object.entries(val)) {
+              if (!FINDING_SEVERITY_ROLES.includes(role)) throw new Error(`findingSeverity.${code}.${role} is not a document role (use ${FINDING_SEVERITY_ROLES.join(' or ')})`);
+              if (typeof level !== 'string' || !SEVERITY_LEVELS.has(level.toLowerCase())) throw new Error(`findingSeverity.${code}.${role} must be high, medium, or low`);
+            }
+            continue;
+          }
           if (typeof val !== 'string' || !SEVERITY_LEVELS.has(val.toLowerCase())) {
-            throw new Error(`findingSeverity.${code} must be high, medium, or low`);
+            throw new Error(`findingSeverity.${code} must be high, medium, or low, or an object of document role to level`);
           }
         }
       }
+
+      applyLabelConfig(merged);
+      applyGlossaryConfig(merged);
+
+      if (merged.codeComments !== undefined) {
+        if (!merged.codeComments || typeof merged.codeComments !== 'object' || Array.isArray(merged.codeComments)) {
+          throw new Error('codeComments must be a JSON object');
+        }
+        if (merged.codeComments.mode !== undefined && merged.codeComments.mode !== 'verified' && merged.codeComments.mode !== 'pointers-only') {
+          throw new Error(`codeComments.mode must be "verified" or "pointers-only", got ${JSON.stringify(merged.codeComments.mode)}`);
+        }
+      }
+
+      // docguard.ignore-macros#FR-001: a bad macro list stops every command like any other configuration error, tier on or off.
+      const ignoreMacros = merged.anchors?.treeSitter?.ignoreMacros;
+      const macroProblem = ignoreMacros === undefined ? null : ignoreMacrosProblem(ignoreMacros);
+      if (macroProblem) throw new Error(macroProblem);
+
+      // FR-001: a malformed `enforcement` is a configuration error, reported like
+      // a bad findingSeverity. The key is never defaulted here, so a run can tell
+      // a chosen mode (source "config") from the default (source "default").
+      resolveEnforcement(merged);
 
       // Auto-detect project type if not set
       if (!merged.projectType) {
@@ -163,9 +250,11 @@ export function loadConfig(projectDir) {
       }
       // Merge .docguardignore patterns into config.ignore so every validator
       // honors them without having to know about the file.
+      normalizeIgnoreConfig(merged);
       mergeIgnoreFile(projectDir, merged);
       return applyDocRoles(projectDir, merged);
     } catch (e) {
+      if (opts.throwOnError) throw new ConfigError(e.message);
       console.error(`${c.red}Error parsing .docguard.json: ${e.message}${c.reset}`);
       process.exit(1);
     }
@@ -176,8 +265,9 @@ export function loadConfig(projectDir) {
   defaults.projectTypeConfig = getProjectTypeDefaults(defaults.projectType);
   // .docguardignore is read even when no .docguard.json exists — keeps
   // ignore-only projects (no config but want to skip paths) working.
+  normalizeIgnoreConfig(defaults);
   mergeIgnoreFile(projectDir, defaults);
-  return defaults;
+  return applyDocRoles(projectDir, defaults);
 }
 
 // PROFILES is exported from shared.mjs (re-exported at line 43)
@@ -242,14 +332,7 @@ export function getProjectTypeDefaults(type) {
  * Non-validator keys are left alone. Unknown keys (forward-compat) are
  * normalized blindly: kebab-case→camelCase always.
  */
-const _KNOWN_VALIDATORS = [
-  'structure', 'docSections', 'docsSync', 'drift', 'changelog', 'testSpec', 'environment',
-  'security', 'architecture', 'freshness', 'traceability', 'docsDiff',
-  'apiSurface', 'metadataSync', 'docsCoverage', 'docQuality', 'todoTracking',
-  'schemaSync', 'specKit', 'crossReference', 'generatedStaleness',
-  'canonicalSync', 'surfaceSync', 'metricsConsistency',
-  'evidence',
-];
+const _KNOWN_VALIDATORS = ALL_VALIDATOR_KEYS;
 
 function _kebabToCamel(k) {
   return k.replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
@@ -277,18 +360,26 @@ function normalizeConfig(cfg) {
       if (Object.hasOwn(normalized, code)) {
         throw new Error(`findingSeverity contains duplicate code ${code}`);
       }
-      normalized[code] = typeof value === 'string' ? value.toLowerCase() : value;
+      normalized[code] = typeof value === 'string' ? value.toLowerCase()
+        : value && typeof value === 'object' && !Array.isArray(value)
+          ? Object.fromEntries(Object.entries(value).map(([r, l]) => [r, typeof l === 'string' ? l.toLowerCase() : l]))
+          : value;
     }
     out.findingSeverity = normalized;
   }
   return out;
 }
 
+const UNSAFE_MERGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const isPlainObject = (v) => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+
 function deepMerge(target, source) {
-  const result = { ...target };
+  const result = isPlainObject(target) ? { ...target } : {};
+  if (!isPlainObject(source)) return result;
   for (const key of Object.keys(source)) {
-    if (source[key] && typeof source[key] === 'object' && !Array.isArray(source[key])) {
-      result[key] = deepMerge(target[key] || {}, source[key]);
+    if (UNSAFE_MERGE_KEYS.has(key)) continue;
+    if (isPlainObject(source[key])) {
+      result[key] = deepMerge(isPlainObject(result[key]) ? result[key] : {}, source[key]);
     } else {
       result[key] = source[key];
     }

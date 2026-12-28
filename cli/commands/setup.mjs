@@ -17,6 +17,7 @@
  * Framework dependency: spec-kit (convention, not code).
  */
 
+import { enforcementClosingLines, enforcementToWrite, modeAfterInit, parseEnforcementFlag, parseWizardAnswer, WIZARD_QUESTION } from '../init-enforcement.mjs';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync } from 'node:fs';
 import { resolve, dirname, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,6 +27,8 @@ import { autoDetectProjectType } from '../config.mjs';
 import { ensureSkills, detectAgentMode, isSpecKitInitialized, getDetectedAgent } from '../ensure-skills.mjs';
 import { readAgentSurface, agentCommand, commandHint } from '../agent-surface.mjs';
 import { resolveHooksTarget } from '../shared-git.mjs';
+import { labelContext } from '../shared-labels.mjs';
+import { languageReadyScaffold } from '../shared-scaffold.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -113,8 +116,22 @@ export async function runSetup(projectDir, config, flags) {
         projectTypeConfig: typeDefaults[detectedType] || typeDefaults.unknown,
       };
 
+      // The strictness question, in plain words; the key is written only for a non-default answer or an explicit flag.
+      let flagMode = null;
+      if (flags.enforcement !== undefined) { try { flagMode = parseEnforcementFlag(flags.enforcement); } catch { /* init reports it */ } }
+      let wizardMode = null;
+      if (interactive && !flagMode) {
+        console.log('');
+        for (const line of WIZARD_QUESTION) console.log(`     ${line.startsWith('How') ? c.bold + line + c.reset : c.dim + line + c.reset}`);
+        let answer = null;
+        while (answer === null) answer = parseWizardAnswer(await askQuestion('     Keep strict? [Y/n]: '));
+        wizardMode = answer;
+      }
+      const enforcementKey = enforcementToWrite({ flagMode, wizardMode });
+      if (enforcementKey) defaultConfig.enforcement = enforcementKey;
       writeFileSync(configPath, JSON.stringify(defaultConfig, null, 2) + '\n', 'utf-8');
       console.log(`     ${c.green}✅ Created .docguard.json${c.reset}`);
+      for (const line of enforcementClosingLines(modeAfterInit(enforcementKey), { written: Boolean(enforcementKey) })) console.log(`     ${c.dim}${line}${c.reset}`);
       configured++;
     }
   }
@@ -161,6 +178,7 @@ export async function runSetup(projectDir, config, flags) {
 
     if (create) {
       const today = new Date().toISOString().split('T')[0];
+      const labels = labelContext(config);
       for (const doc of missingDocs) {
         const destPath = resolve(projectDir, doc.file);
         const templatePath = resolve(TEMPLATES_DIR, doc.template);
@@ -171,7 +189,7 @@ export async function runSetup(projectDir, config, flags) {
         }
 
         if (existsSync(templatePath)) {
-          const content = readFileSync(templatePath, 'utf-8').replace(/YYYY-MM-DD/g, today);
+          const content = languageReadyScaffold(doc.file, readFileSync(templatePath, 'utf-8').replace(/YYYY-MM-DD/g, today), labels);
           writeFileSync(destPath, content, 'utf-8');
           console.log(`     ${c.green}✅ Created ${doc.file}${c.reset}`);
           configured++;
@@ -335,7 +353,7 @@ export async function runSetup(projectDir, config, flags) {
   }
 
   if (missingConfigs.length > 0) {
-    console.log(`  ${c.dim}   Run ${c.cyan}docguard agents${c.dim} to generate agent-specific configs${c.reset}`);
+    console.log(`  ${c.dim}   Run ${c.cyan}docguard init --with agents${c.dim} to generate agent-specific configs${c.reset}`);
   }
 
   console.log('');
